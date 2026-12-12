@@ -25,7 +25,21 @@
   - `internal/<svc>/adapter/{grpc,mysql,<dep>client}`: inbound and outbound adapters that implement or call the ports.
   - `cmd/<svc>/main.go` is the composition root and the only place adapters are wired.
   - `internal/platform/*` holds shared infrastructure libraries.
-  - Tasks 9–13 must be re-laid out to this rule before Phase C starts.
+  - Phase C (Tasks 9–10) is already written in this layout.
+  - Tasks 11–13 still show the old flat layout. Re-write each one to the map below at the start of its phase, keeping the same behaviour and tests:
+
+    | Old file | New location |
+    |---|---|
+    | `internal/user/user.go` (User, validation, lockout rule, errors) | `internal/user/domain/user.go` |
+    | Register/Login logic | `internal/user/usecase/service.go`, with ports `Repository`, `WalletClient`, `TokenIssuer` (satisfied by `*authjwt.Issuer`) and `Metrics` in `usecase/ports.go` |
+    | `store.go` | `internal/user/adapter/mysql/repository.go` |
+    | `walletclient.go` | `internal/user/adapter/walletclient/client.go` |
+    | `metrics.go` | `internal/user/adapter/prom/metrics.go` |
+    | `grpc.go` | `internal/user/adapter/grpc/server.go` |
+    | `internal/payment/order.go` (status machine, `app_trans_id` rule) | `internal/payment/domain/order.go` |
+    | `service.go` | `internal/payment/usecase/{ports.go,service.go}` |
+    | `store.go`, `walletclient.go`, `metrics.go`, `grpc.go` | `internal/payment/adapter/{mysql,walletclient,prom,grpc}/` |
+    | `internal/gateway/*` | `internal/gateway/adapter/http/` (router, MAC/JWT middleware, handlers, response mapping) and `internal/gateway/adapter/prom/`. The gateway owns no business rules, so it has no domain or usecase layer. |
 - **Comments:** do not over-comment.
   - Give each exported function a short doc comment saying what it does.
   - Comment only logic that is genuinely non-obvious: locking order, idempotency, retry-on-duplicate, MySQL SET evaluation order, timing equalisation.
@@ -62,10 +76,10 @@ internal/platform/
   grpcx/      gRPC server/dialer with prom metrics + otelgrpc + health
   mysqlx/     open DB with otelsql + pool metrics; duplicate-key check
   runner/     run components with graceful shutdown
-internal/wallet/   domain, service (SQL), metrics, gRPC adapter
-internal/user/     service, SQL store, wallet client, metrics, gRPC adapter
-internal/payment/  order domain, service, SQL store, wallet client, metrics, gRPC adapter
-internal/gateway/  routes, MAC/JWT auth, response mapping, metrics
+internal/<svc>/domain/      entities + pure rules (wallet, user, payment)
+internal/<svc>/usecase/     application services + ports
+internal/<svc>/adapter/     grpc (inbound), mysql, prom, walletclient (outbound)
+internal/gateway/adapter/   http (routes, auth, response mapping), prom
 cmd/{wallet-svc,user-svc,payment-svc,api-gateway}/main.go
 deploy/docker-compose.yml
 deploy/mysql/init/{01-schema.sql,02-seed.sql}
@@ -2261,26 +2275,36 @@ Expected: 3 apps, 4 accounts, table `users`. (Init scripts only run on an empty 
 
 ---
 
-### Task 9: Wallet core — double-entry ledger
+### Task 9: Wallet core — domain, use cases, MySQL and metrics adapters
 
 **Files:**
-- Create: `internal/wallet/domain.go`, `internal/wallet/service.go`, `internal/wallet/metrics.go`
-- Test: `internal/wallet/domain_test.go`, `internal/wallet/service_integration_test.go`
+- Create: `internal/wallet/domain/wallet.go`, `internal/wallet/usecase/ports.go`, `internal/wallet/usecase/service.go`, `internal/wallet/adapter/mysql/repository.go`, `internal/wallet/adapter/prom/metrics.go`
+- Test: `internal/wallet/domain/wallet_test.go`, `internal/wallet/usecase/service_test.go`, `internal/wallet/adapter/mysql/repository_integration_test.go`
+
+**Layering:** `domain` imports only the standard library. `usecase` imports `domain` and declares the ports `Repository`, `Tx` and `Metrics`. `adapter/mysql` and `adapter/prom` implement those ports. Nothing imports an adapter except `cmd/wallet-svc`.
 
 **Interfaces:**
 - Consumes: `mysqlx.IsDuplicateKey`
 - Produces:
-  - types `OwnerType` (`OwnerUser="USER"`, `OwnerMerchant="MERCHANT"`, `OwnerSystem="SYSTEM"`), `Owner{Type OwnerType; ID string}`, `Account{ID int64; Owner Owner; Balance int64}`, `Entry{AccountID, Amount int64}`, `TransferType` (`TransferTopup="TOPUP"`, `TransferPayment="PAYMENT"`), `Transaction{TransferID int64; Type TransferType; Ref string; Amount int64; CreatedAt time.Time}`, `Result{TransferID, Balance int64; Replayed bool}`; const `BankClearing = "bank_clearing"`
-  - errors `ErrInvalidArgument`, `ErrInsufficientFunds`, `ErrAccountNotFound`, `ErrRefConflict`
-  - `PlanTransfer(from, to Account, amount int64) ([]Entry, error)`
-  - `NewMetrics(reg prometheus.Registerer) *Metrics`; `NewService(db *sql.DB, m *Metrics) *Service`
-  - `(*Service).OpenAccount(ctx, Owner) (int64, error)`, `Topup(ctx, userID string, amount int64, ref string) (Result, error)`, `Pay(ctx, userID, appID string, amount int64, ref string) (Result, error)`, `GetBalance(ctx, userID string) (int64, error)`, `ListTransactions(ctx, userID string, limit int) ([]Transaction, error)`, `CheckLedger(ctx) error`
-  - metrics `paylens_transfers_total{type,result}`, `paylens_transfer_amount_vnd_total{type}`, `paylens_ledger_imbalance`
+  - `domain`:
+    - types `OwnerType` (`OwnerUser="USER"`, `OwnerMerchant="MERCHANT"`, `OwnerSystem="SYSTEM"`), `Owner{Type OwnerType; ID string}`, `Account{ID int64; Owner Owner; Balance int64}`, `Entry{AccountID, Amount int64}`;
+    - `TransferType` (`TransferTopup="TOPUP"`, `TransferPayment="PAYMENT"`), `Transfer{ID int64; Type TransferType; Ref string; FromID, ToID, Amount int64}` with `(Transfer).Matches(Transfer) bool`, `Transaction{TransferID int64; Type TransferType; Ref string; Amount int64; CreatedAt time.Time}`;
+    - const `BankClearing = "bank_clearing"`;
+    - errors `ErrInvalidArgument`, `ErrInsufficientFunds`, `ErrAccountNotFound`, `ErrRefConflict`;
+    - `PlanTransfer(from, to Account, amount int64) ([]Entry, error)`.
+  - `usecase`:
+    - ports `Repository`, `Tx`, `Metrics` (exact signatures in Step 5);
+    - `ErrDuplicateRef`;
+    - result labels `ResultOK="ok"`, `ResultReplayed="replayed"`, `ResultInsufficientFunds="insufficient_funds"`, `ResultInvalid="invalid"`, `ResultAccountNotFound="account_not_found"`, `ResultRefConflict="ref_conflict"`, `ResultError="error"`;
+    - `Result{TransferID, Balance int64; Replayed bool}`;
+    - `NewService(repo Repository, m Metrics) *Service` with methods `OpenAccount(ctx, domain.Owner) (int64, error)`, `Topup(ctx, userID string, amount int64, ref string) (Result, error)`, `Pay(ctx, userID, appID string, amount int64, ref string) (Result, error)`, `GetBalance(ctx, userID string) (int64, error)`, `ListTransactions(ctx, userID string, limit int) ([]domain.Transaction, error)`, `CheckLedger(ctx) error`.
+  - `adapter/mysql`: `NewRepository(db *sql.DB) *Repository`, which implements `usecase.Repository`.
+  - `adapter/prom`: `New(reg prometheus.Registerer) *Metrics`, which implements `usecase.Metrics`. Metrics: `paylens_transfers_total{type,result}`, `paylens_transfer_amount_vnd_total{type}`, `paylens_ledger_imbalance`.
 
-- [ ] **Step 1: Write the failing domain test** `internal/wallet/domain_test.go`
+- [ ] **Step 1: Write the failing domain test** `internal/wallet/domain/wallet_test.go`
 
 ```go
-package wallet
+package domain
 
 import (
 	"errors"
@@ -2328,25 +2352,39 @@ func TestPlanTransfer(t *testing.T) {
 		})
 	}
 }
+
+func TestTransferMatchesIgnoresID(t *testing.T) {
+	a := Transfer{ID: 1, Type: TransferTopup, Ref: "r", FromID: 1, ToID: 2, Amount: 5}
+	b := a
+	b.ID = 0
+	if !a.Matches(b) {
+		t.Fatal("same money movement must match")
+	}
+	b.Amount = 6
+	if a.Matches(b) {
+		t.Fatal("different amount must not match")
+	}
+}
 ```
 
 - [ ] **Step 2: Run to verify it fails**
 
-Run: `go test ./internal/wallet/`
+Run: `go test ./internal/wallet/domain/`
 Expected: FAIL — `undefined: Account`.
 
-- [ ] **Step 3: Implement `internal/wallet/domain.go`**
+- [ ] **Step 3: Implement `internal/wallet/domain/wallet.go`**
 
 ```go
-// Package wallet keeps balances in a double-entry ledger: every transfer
-// writes two entries that sum to zero, so all balances together sum to zero.
-package wallet
+// Package domain holds the wallet's double-entry rules: every transfer writes
+// two entries that sum to zero, so all balances together sum to zero.
+package domain
 
 import (
 	"errors"
 	"time"
 )
 
+// OwnerType says who owns an account.
 type OwnerType string
 
 const (
@@ -2358,6 +2396,7 @@ const (
 // BankClearing is the SYSTEM account that funds topups.
 const BankClearing = "bank_clearing"
 
+// TransferType is the business reason for a transfer.
 type TransferType string
 
 const (
@@ -2365,27 +2404,46 @@ const (
 	TransferPayment TransferType = "PAYMENT"
 )
 
+// Owner identifies an account by who owns it.
 type Owner struct {
 	Type OwnerType
 	ID   string
 }
 
+// Account holds a balance in VND.
 type Account struct {
 	ID      int64
 	Owner   Owner
 	Balance int64
 }
 
+// Entry is one leg of a transfer.
 type Entry struct {
 	AccountID int64
 	Amount    int64
 }
 
+// Transfer moves Amount between two accounts; (Type, Ref) is unique.
+type Transfer struct {
+	ID     int64
+	Type   TransferType
+	Ref    string
+	FromID int64
+	ToID   int64
+	Amount int64
+}
+
+// Matches reports whether t and o move the same money, ignoring ids.
+func (t Transfer) Matches(o Transfer) bool {
+	return t.Type == o.Type && t.Ref == o.Ref && t.FromID == o.FromID && t.ToID == o.ToID && t.Amount == o.Amount
+}
+
+// Transaction is a transfer seen from one account.
 type Transaction struct {
 	TransferID int64
 	Type       TransferType
 	Ref        string
-	Amount     int64 // signed, from the account owner's point of view
+	Amount     int64 // signed: negative is money out
 	CreatedAt  time.Time
 }
 
@@ -2396,9 +2454,8 @@ var (
 	ErrRefConflict       = errors.New("ref already used with different parameters")
 )
 
-// PlanTransfer returns the two ledger entries moving amount from one account
-// to another. SYSTEM accounts may go negative: they mirror money held
-// outside the wallet.
+// PlanTransfer returns the two entries moving amount between accounts.
+// SYSTEM accounts may go negative: they mirror money held outside the wallet.
 func PlanTransfer(from, to Account, amount int64) ([]Entry, error) {
 	if amount <= 0 || from.ID == to.ID {
 		return nil, ErrInvalidArgument
@@ -2410,15 +2467,405 @@ func PlanTransfer(from, to Account, amount int64) ([]Entry, error) {
 }
 ```
 
-- [ ] **Step 4: Run domain test**
+- [ ] **Step 4: Run domain tests**
 
-Run: `go test ./internal/wallet/`
+Run: `go test ./internal/wallet/domain/`
 Expected: PASS.
 
-- [ ] **Step 5: Write the failing integration test** `internal/wallet/service_integration_test.go`
+- [ ] **Step 5: Write the ports** `internal/wallet/usecase/ports.go`
 
 ```go
-package wallet
+package usecase
+
+import (
+	"context"
+	"errors"
+
+	"paylens/internal/wallet/domain"
+)
+
+// ErrDuplicateRef is returned by Tx.SaveTransfer when a concurrent
+// transaction already stored the same (type, ref).
+var ErrDuplicateRef = errors.New("duplicate transfer ref")
+
+// Repository persists accounts and transfers. Missing accounts are
+// reported as domain.ErrAccountNotFound.
+type Repository interface {
+	OpenAccount(ctx context.Context, owner domain.Owner) (int64, error)
+	Balance(ctx context.Context, owner domain.Owner) (int64, error)
+	Transactions(ctx context.Context, owner domain.Owner, limit int) ([]domain.Transaction, error)
+	SumBalances(ctx context.Context) (int64, error)
+	// InTx runs fn in one transaction and commits only if fn returns nil.
+	InTx(ctx context.Context, fn func(Tx) error) error
+}
+
+// Tx is what a transfer needs inside one transaction.
+type Tx interface {
+	AccountID(ctx context.Context, owner domain.Owner) (int64, error)
+	// LockAccounts row-locks both accounts in ascending id order, so two
+	// transfers over the same pair cannot deadlock.
+	LockAccounts(ctx context.Context, a, b int64) (map[int64]domain.Account, error)
+	FindTransfer(ctx context.Context, typ domain.TransferType, ref string) (domain.Transfer, bool, error)
+	// SaveTransfer stores t and its entries and applies them to balances.
+	SaveTransfer(ctx context.Context, t domain.Transfer, entries []domain.Entry) (int64, error)
+}
+
+// Metrics records business outcomes.
+type Metrics interface {
+	TransferDone(typ domain.TransferType, amount int64, result string)
+	LedgerImbalance(sum int64)
+}
+```
+
+- [ ] **Step 6: Write the failing use-case test** `internal/wallet/usecase/service_test.go`
+
+This test shows why the use case depends on ports. Without a database, it reproduces the race where two requests with the same ref both pass `FindTransfer`.
+
+```go
+package usecase
+
+import (
+	"context"
+	"testing"
+
+	"paylens/internal/wallet/domain"
+)
+
+type fakeRepo struct {
+	Repository // methods this test does not use stay nil
+	tx         *fakeTx
+	calls      int
+}
+
+func (r *fakeRepo) InTx(_ context.Context, fn func(Tx) error) error {
+	r.calls++
+	return fn(r.tx)
+}
+
+type fakeTx struct {
+	accounts     []domain.Account
+	saved        []domain.Transfer
+	racingInsert bool
+}
+
+func (f *fakeTx) AccountID(_ context.Context, o domain.Owner) (int64, error) {
+	for _, a := range f.accounts {
+		if a.Owner == o {
+			return a.ID, nil
+		}
+	}
+	return 0, domain.ErrAccountNotFound
+}
+
+func (f *fakeTx) LockAccounts(_ context.Context, a, b int64) (map[int64]domain.Account, error) {
+	out := map[int64]domain.Account{}
+	for _, acc := range f.accounts {
+		if acc.ID == a || acc.ID == b {
+			out[acc.ID] = acc
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeTx) FindTransfer(_ context.Context, typ domain.TransferType, ref string) (domain.Transfer, bool, error) {
+	for _, t := range f.saved {
+		if t.Type == typ && t.Ref == ref {
+			return t, true, nil
+		}
+	}
+	return domain.Transfer{}, false, nil
+}
+
+func (f *fakeTx) SaveTransfer(_ context.Context, t domain.Transfer, _ []domain.Entry) (int64, error) {
+	t.ID = int64(len(f.saved) + 1)
+	f.saved = append(f.saved, t)
+	if f.racingInsert {
+		f.racingInsert = false
+		return 0, ErrDuplicateRef // a concurrent request committed this ref first
+	}
+	return t.ID, nil
+}
+
+type nopMetrics struct{}
+
+func (nopMetrics) TransferDone(domain.TransferType, int64, string) {}
+func (nopMetrics) LedgerImbalance(int64)                           {}
+
+func TestTransferReplaysAfterConcurrentDuplicate(t *testing.T) {
+	tx := &fakeTx{
+		accounts: []domain.Account{
+			{ID: 1, Owner: domain.Owner{Type: domain.OwnerSystem, ID: domain.BankClearing}},
+			{ID: 2, Owner: domain.Owner{Type: domain.OwnerUser, ID: "u1"}},
+		},
+		racingInsert: true,
+	}
+	repo := &fakeRepo{tx: tx}
+	res, err := NewService(repo, nopMetrics{}).Topup(context.Background(), "u1", 5_000, "ref-1")
+	if err != nil || !res.Replayed || res.TransferID != 1 {
+		t.Fatalf("Topup = %+v, %v; want replay of transfer 1", res, err)
+	}
+	if repo.calls != 2 {
+		t.Fatalf("transactions = %d, want 2 (one retry)", repo.calls)
+	}
+}
+```
+
+- [ ] **Step 7: Run to verify it fails**
+
+Run: `go test ./internal/wallet/usecase/`
+Expected: FAIL — `undefined: NewService`.
+
+- [ ] **Step 8: Implement `internal/wallet/usecase/service.go`**
+
+```go
+// Package usecase implements the wallet's application services on top of
+// the ports declared in ports.go.
+package usecase
+
+import (
+	"context"
+	"errors"
+
+	"paylens/internal/wallet/domain"
+)
+
+// Transfer results, used as a bounded metric label.
+const (
+	ResultOK                = "ok"
+	ResultReplayed          = "replayed"
+	ResultInsufficientFunds = "insufficient_funds"
+	ResultInvalid           = "invalid"
+	ResultAccountNotFound   = "account_not_found"
+	ResultRefConflict       = "ref_conflict"
+	ResultError             = "error"
+)
+
+// Service runs wallet use cases.
+type Service struct {
+	repo    Repository
+	metrics Metrics
+}
+
+// NewService returns a Service using repo for storage.
+func NewService(repo Repository, m Metrics) *Service {
+	return &Service{repo: repo, metrics: m}
+}
+
+// Result reports the transfer and the user's balance after it.
+type Result struct {
+	TransferID int64
+	Balance    int64
+	Replayed   bool // ref was already processed; nothing moved this time
+}
+
+type transferSpec struct {
+	typ      domain.TransferType
+	from, to domain.Owner
+	user     domain.Owner // whose balance is reported back
+	amount   int64
+	ref      string
+}
+
+// OpenAccount creates the owner's account, or returns the existing one.
+func (s *Service) OpenAccount(ctx context.Context, owner domain.Owner) (int64, error) {
+	if owner.ID == "" {
+		return 0, domain.ErrInvalidArgument
+	}
+	return s.repo.OpenAccount(ctx, owner)
+}
+
+// Topup moves money from bank clearing to the user. Idempotent on ref.
+func (s *Service) Topup(ctx context.Context, userID string, amount int64, ref string) (Result, error) {
+	user := domain.Owner{Type: domain.OwnerUser, ID: userID}
+	bank := domain.Owner{Type: domain.OwnerSystem, ID: domain.BankClearing}
+	return s.transfer(ctx, transferSpec{typ: domain.TransferTopup, from: bank, to: user, user: user, amount: amount, ref: ref})
+}
+
+// Pay moves money from the user to the merchant app. Idempotent on ref.
+func (s *Service) Pay(ctx context.Context, userID, appID string, amount int64, ref string) (Result, error) {
+	user := domain.Owner{Type: domain.OwnerUser, ID: userID}
+	merchant := domain.Owner{Type: domain.OwnerMerchant, ID: appID}
+	return s.transfer(ctx, transferSpec{typ: domain.TransferPayment, from: user, to: merchant, user: user, amount: amount, ref: ref})
+}
+
+func (s *Service) transfer(ctx context.Context, sp transferSpec) (res Result, err error) {
+	defer func() { s.metrics.TransferDone(sp.typ, sp.amount, transferResult(res, err)) }()
+	if sp.amount <= 0 || sp.ref == "" || sp.user.ID == "" {
+		return Result{}, domain.ErrInvalidArgument
+	}
+	// Two requests with the same ref can both pass FindTransfer; the loser
+	// gets ErrDuplicateRef on insert and one retry replays the winner.
+	res, err = s.transferOnce(ctx, sp)
+	if errors.Is(err, ErrDuplicateRef) {
+		res, err = s.transferOnce(ctx, sp)
+	}
+	return res, err
+}
+
+func (s *Service) transferOnce(ctx context.Context, sp transferSpec) (Result, error) {
+	var res Result
+	err := s.repo.InTx(ctx, func(tx Tx) error {
+		fromID, err := tx.AccountID(ctx, sp.from)
+		if err != nil {
+			return err
+		}
+		toID, err := tx.AccountID(ctx, sp.to)
+		if err != nil {
+			return err
+		}
+		accts, err := tx.LockAccounts(ctx, fromID, toID)
+		if err != nil {
+			return err
+		}
+		userAcct := accts[fromID]
+		if sp.user == sp.to {
+			userAcct = accts[toID]
+		}
+
+		want := domain.Transfer{Type: sp.typ, Ref: sp.ref, FromID: fromID, ToID: toID, Amount: sp.amount}
+		prev, found, err := tx.FindTransfer(ctx, sp.typ, sp.ref)
+		if err != nil {
+			return err
+		}
+		if found {
+			if !prev.Matches(want) {
+				return domain.ErrRefConflict
+			}
+			res = Result{TransferID: prev.ID, Balance: userAcct.Balance, Replayed: true}
+			return nil
+		}
+
+		entries, err := domain.PlanTransfer(accts[fromID], accts[toID], sp.amount)
+		if err != nil {
+			return err
+		}
+		id, err := tx.SaveTransfer(ctx, want, entries)
+		if err != nil {
+			return err
+		}
+		balance := userAcct.Balance
+		for _, e := range entries {
+			if e.AccountID == userAcct.ID {
+				balance += e.Amount
+			}
+		}
+		res = Result{TransferID: id, Balance: balance}
+		return nil
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	return res, nil
+}
+
+// GetBalance returns the user's balance.
+func (s *Service) GetBalance(ctx context.Context, userID string) (int64, error) {
+	return s.repo.Balance(ctx, domain.Owner{Type: domain.OwnerUser, ID: userID})
+}
+
+// ListTransactions returns the user's latest transactions, newest first.
+func (s *Service) ListTransactions(ctx context.Context, userID string, limit int) ([]domain.Transaction, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	return s.repo.Transactions(ctx, domain.Owner{Type: domain.OwnerUser, ID: userID}, limit)
+}
+
+// CheckLedger publishes the sum of all balances, which must always be 0.
+func (s *Service) CheckLedger(ctx context.Context) error {
+	sum, err := s.repo.SumBalances(ctx)
+	if err != nil {
+		return err
+	}
+	s.metrics.LedgerImbalance(sum)
+	return nil
+}
+
+func transferResult(res Result, err error) string {
+	switch {
+	case err == nil && res.Replayed:
+		return ResultReplayed
+	case err == nil:
+		return ResultOK
+	case errors.Is(err, domain.ErrInsufficientFunds):
+		return ResultInsufficientFunds
+	case errors.Is(err, domain.ErrInvalidArgument):
+		return ResultInvalid
+	case errors.Is(err, domain.ErrAccountNotFound):
+		return ResultAccountNotFound
+	case errors.Is(err, domain.ErrRefConflict):
+		return ResultRefConflict
+	default:
+		return ResultError
+	}
+}
+```
+
+- [ ] **Step 9: Run use-case tests**
+
+Run: `go test ./internal/wallet/usecase/`
+Expected: PASS.
+
+- [ ] **Step 10: Implement `internal/wallet/adapter/prom/metrics.go`**
+
+```go
+// Package prom exposes wallet business metrics to Prometheus.
+package prom
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"paylens/internal/wallet/domain"
+	"paylens/internal/wallet/usecase"
+)
+
+// Metrics implements usecase.Metrics.
+type Metrics struct {
+	transfers *prometheus.CounterVec
+	amount    *prometheus.CounterVec
+	imbalance prometheus.Gauge
+}
+
+// New registers the wallet metrics on reg.
+func New(reg prometheus.Registerer) *Metrics {
+	f := promauto.With(reg)
+	return &Metrics{
+		transfers: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "paylens_transfers_total",
+			Help: "Wallet transfers by type and result.",
+		}, []string{"type", "result"}),
+		amount: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "paylens_transfer_amount_vnd_total",
+			Help: "Money moved by newly committed transfers, in VND.",
+		}, []string{"type"}),
+		imbalance: f.NewGauge(prometheus.GaugeOpts{
+			Name: "paylens_ledger_imbalance",
+			Help: "Sum of all account balances in VND. A double-entry ledger keeps it at 0.",
+		}),
+	}
+}
+
+// TransferDone counts a transfer; money moved is added only when it committed.
+func (m *Metrics) TransferDone(typ domain.TransferType, amount int64, result string) {
+	m.transfers.WithLabelValues(string(typ), result).Inc()
+	if result == usecase.ResultOK {
+		m.amount.WithLabelValues(string(typ)).Add(float64(amount))
+	}
+}
+
+// LedgerImbalance publishes the latest sum of all balances.
+func (m *Metrics) LedgerImbalance(sum int64) {
+	m.imbalance.Set(float64(sum))
+}
+```
+
+- [ ] **Step 11: Write the failing integration test** `internal/wallet/adapter/mysql/repository_integration_test.go`
+
+It drives the real use case over the real repository. That is the only way to prove the locking and the uniqueness constraints.
+
+```go
+package mysql_test
 
 import (
 	"context"
@@ -2431,11 +2878,19 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus"
+
+	"paylens/internal/wallet/adapter/mysql"
+	"paylens/internal/wallet/domain"
+	"paylens/internal/wallet/usecase"
 )
 
+type nopMetrics struct{}
+
+func (nopMetrics) TransferDone(domain.TransferType, int64, string) {}
+func (nopMetrics) LedgerImbalance(int64)                           {}
+
 // Integration tests need `make up-infra` and run via `make test-integration`.
-func newTestService(t *testing.T) (*Service, *sql.DB) {
+func newTestService(t *testing.T) (*usecase.Service, *sql.DB) {
 	t.Helper()
 	base := os.Getenv("PAYLENS_TEST_MYSQL")
 	if base == "" {
@@ -2447,19 +2902,19 @@ func newTestService(t *testing.T) (*Service, *sql.DB) {
 	}
 	db.SetMaxOpenConns(20)
 	t.Cleanup(func() { _ = db.Close() })
-	return NewService(db, NewMetrics(prometheus.NewRegistry())), db
+	return usecase.NewService(mysql.NewRepository(db), nopMetrics{}), db
 }
 
 func uniq(prefix string) string { return prefix + "-" + uuid.NewString()[:8] }
 
-func openPair(t *testing.T, s *Service) (user, app string) {
+func openPair(t *testing.T, s *usecase.Service) (user, app string) {
 	t.Helper()
 	ctx := context.Background()
 	user, app = uniq("user"), uniq("app")
-	if _, err := s.OpenAccount(ctx, Owner{OwnerUser, user}); err != nil {
+	if _, err := s.OpenAccount(ctx, domain.Owner{Type: domain.OwnerUser, ID: user}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.OpenAccount(ctx, Owner{OwnerMerchant, app}); err != nil {
+	if _, err := s.OpenAccount(ctx, domain.Owner{Type: domain.OwnerMerchant, ID: app}); err != nil {
 		t.Fatal(err)
 	}
 	return user, app
@@ -2476,7 +2931,7 @@ func TestIntegrationTopupThenPay(t *testing.T) {
 	if r, err := s.Pay(ctx, user, app, 30_000, uniq("order")); err != nil || r.Balance != 70_000 {
 		t.Fatalf("pay = %+v, %v", r, err)
 	}
-	if _, err := s.Pay(ctx, user, app, 80_000, uniq("order")); !errors.Is(err, ErrInsufficientFunds) {
+	if _, err := s.Pay(ctx, user, app, 80_000, uniq("order")); !errors.Is(err, domain.ErrInsufficientFunds) {
 		t.Fatalf("overdraft err = %v", err)
 	}
 	txs, err := s.ListTransactions(ctx, user, 10)
@@ -2485,6 +2940,9 @@ func TestIntegrationTopupThenPay(t *testing.T) {
 	}
 	if b, err := s.GetBalance(ctx, user); err != nil || b != 70_000 {
 		t.Fatalf("balance = %d, %v", b, err)
+	}
+	if _, err := s.GetBalance(ctx, uniq("nobody")); !errors.Is(err, domain.ErrAccountNotFound) {
+		t.Fatalf("missing account err = %v", err)
 	}
 }
 
@@ -2502,7 +2960,7 @@ func TestIntegrationIdempotentRef(t *testing.T) {
 	if err != nil || !again.Replayed || again.TransferID != first.TransferID || again.Balance != 50_000 {
 		t.Fatalf("replay = %+v, %v", again, err)
 	}
-	if _, err := s.Topup(ctx, user, 60_000, ref); !errors.Is(err, ErrRefConflict) {
+	if _, err := s.Topup(ctx, user, 60_000, ref); !errors.Is(err, domain.ErrRefConflict) {
 		t.Fatalf("conflicting replay err = %v", err)
 	}
 }
@@ -2510,7 +2968,7 @@ func TestIntegrationIdempotentRef(t *testing.T) {
 func TestIntegrationOpenAccountIsIdempotent(t *testing.T) {
 	s, _ := newTestService(t)
 	ctx := context.Background()
-	owner := Owner{OwnerUser, uniq("user")}
+	owner := domain.Owner{Type: domain.OwnerUser, ID: uniq("user")}
 	a, err1 := s.OpenAccount(ctx, owner)
 	b, err2 := s.OpenAccount(ctx, owner)
 	if err1 != nil || err2 != nil || a != b {
@@ -2529,19 +2987,17 @@ func TestIntegrationConcurrentPaysNeverOverdraw(t *testing.T) {
 	var ok, insufficient atomic.Int64
 	var wg sync.WaitGroup
 	for range 120 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, err := s.Pay(ctx, user, app, 10_000, uniq("order"))
 			switch {
 			case err == nil:
 				ok.Add(1)
-			case errors.Is(err, ErrInsufficientFunds):
+			case errors.Is(err, domain.ErrInsufficientFunds):
 				insufficient.Add(1)
 			default:
 				t.Errorf("pay: %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -2555,79 +3011,16 @@ func TestIntegrationConcurrentPaysNeverOverdraw(t *testing.T) {
 }
 ```
 
-- [ ] **Step 6: Run to verify it fails**
+- [ ] **Step 12: Run to verify it fails**
 
 Run: `go mod tidy; make up-infra && make test-integration`
-Expected: FAIL to compile — `undefined: NewService`.
+Expected: FAIL to compile — `undefined: mysql.NewRepository`.
 
-- [ ] **Step 7: Implement `internal/wallet/metrics.go`**
-
-```go
-package wallet
-
-import (
-	"errors"
-
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
-)
-
-type Metrics struct {
-	transfers *prometheus.CounterVec
-	amount    *prometheus.CounterVec
-	imbalance prometheus.Gauge
-}
-
-func NewMetrics(reg prometheus.Registerer) *Metrics {
-	f := promauto.With(reg)
-	return &Metrics{
-		transfers: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "paylens_transfers_total",
-			Help: "Wallet transfers by type and result.",
-		}, []string{"type", "result"}),
-		amount: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "paylens_transfer_amount_vnd_total",
-			Help: "Money moved by newly committed transfers, in VND.",
-		}, []string{"type"}),
-		imbalance: f.NewGauge(prometheus.GaugeOpts{
-			Name: "paylens_ledger_imbalance",
-			Help: "Sum of all account balances in VND. A double-entry ledger keeps it at 0.",
-		}),
-	}
-}
-
-func (m *Metrics) observeTransfer(typ TransferType, amount int64, res Result, err error) {
-	result := transferResult(res, err)
-	m.transfers.WithLabelValues(string(typ), result).Inc()
-	if result == "ok" {
-		m.amount.WithLabelValues(string(typ)).Add(float64(amount))
-	}
-}
-
-func transferResult(res Result, err error) string {
-	switch {
-	case err == nil && res.Replayed:
-		return "replayed"
-	case err == nil:
-		return "ok"
-	case errors.Is(err, ErrInsufficientFunds):
-		return "insufficient_funds"
-	case errors.Is(err, ErrInvalidArgument):
-		return "invalid"
-	case errors.Is(err, ErrAccountNotFound):
-		return "account_not_found"
-	case errors.Is(err, ErrRefConflict):
-		return "ref_conflict"
-	default:
-		return "error"
-	}
-}
-```
-
-- [ ] **Step 8: Implement `internal/wallet/service.go`**
+- [ ] **Step 13: Implement `internal/wallet/adapter/mysql/repository.go`**
 
 ```go
-package wallet
+// Package mysql implements the wallet repository on MySQL.
+package mysql
 
 import (
 	"context"
@@ -2635,38 +3028,26 @@ import (
 	"errors"
 
 	"paylens/internal/platform/mysqlx"
+	"paylens/internal/wallet/domain"
+	"paylens/internal/wallet/usecase"
 )
 
-type Service struct {
-	db      *sql.DB
-	metrics *Metrics
+var _ usecase.Repository = (*Repository)(nil)
+
+// Repository implements usecase.Repository.
+type Repository struct {
+	db *sql.DB
 }
 
-func NewService(db *sql.DB, m *Metrics) *Service {
-	return &Service{db: db, metrics: m}
+// NewRepository returns a Repository on db (database paylens_wallet).
+func NewRepository(db *sql.DB) *Repository {
+	return &Repository{db: db}
 }
 
-// Result reports the transfer and the user's balance after it.
-type Result struct {
-	TransferID int64
-	Balance    int64
-	Replayed   bool // ref was already processed; nothing moved this time
-}
-
-type transferSpec struct {
-	typ      TransferType
-	from, to Owner
-	user     Owner // whose balance is reported back
-	amount   int64
-	ref      string
-}
-
-func (s *Service) OpenAccount(ctx context.Context, owner Owner) (int64, error) {
-	if owner.ID == "" {
-		return 0, ErrInvalidArgument
-	}
+// OpenAccount inserts the account or returns the existing id.
+func (r *Repository) OpenAccount(ctx context.Context, owner domain.Owner) (int64, error) {
 	// LAST_INSERT_ID(id) makes the existing id come back on duplicates.
-	res, err := s.db.ExecContext(ctx,
+	res, err := r.db.ExecContext(ctx,
 		`INSERT INTO accounts (owner_type, owner_id) VALUES (?, ?)
 		 ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`, owner.Type, owner.ID)
 	if err != nil {
@@ -2675,176 +3056,34 @@ func (s *Service) OpenAccount(ctx context.Context, owner Owner) (int64, error) {
 	return res.LastInsertId()
 }
 
-func (s *Service) Topup(ctx context.Context, userID string, amount int64, ref string) (Result, error) {
-	user := Owner{OwnerUser, userID}
-	return s.transfer(ctx, transferSpec{
-		typ: TransferTopup, from: Owner{OwnerSystem, BankClearing}, to: user, user: user, amount: amount, ref: ref,
-	})
-}
-
-func (s *Service) Pay(ctx context.Context, userID, appID string, amount int64, ref string) (Result, error) {
-	user := Owner{OwnerUser, userID}
-	return s.transfer(ctx, transferSpec{
-		typ: TransferPayment, from: user, to: Owner{OwnerMerchant, appID}, user: user, amount: amount, ref: ref,
-	})
-}
-
-func (s *Service) transfer(ctx context.Context, sp transferSpec) (res Result, err error) {
-	defer func() { s.metrics.observeTransfer(sp.typ, sp.amount, res, err) }()
-	if sp.amount <= 0 || sp.ref == "" || sp.user.ID == "" {
-		return Result{}, ErrInvalidArgument
-	}
-	// A concurrent request with the same ref can pass the lookup and then hit
-	// uk_type_ref on insert; one retry sees the committed transfer.
-	res, err = s.transferOnce(ctx, sp)
-	if mysqlx.IsDuplicateKey(err) {
-		res, err = s.transferOnce(ctx, sp)
-	}
-	return res, err
-}
-
-func (s *Service) transferOnce(ctx context.Context, sp transferSpec) (Result, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Result{}, err
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-
-	fromID, err := accountID(ctx, tx, sp.from)
-	if err != nil {
-		return Result{}, err
-	}
-	toID, err := accountID(ctx, tx, sp.to)
-	if err != nil {
-		return Result{}, err
-	}
-	accts, err := lockAccounts(ctx, tx, fromID, toID)
-	if err != nil {
-		return Result{}, err
-	}
-	userAcct := accts[fromID]
-	if sp.user == sp.to {
-		userAcct = accts[toID]
-	}
-
-	prev, found, err := findTransfer(ctx, tx, sp.typ, sp.ref)
-	if err != nil {
-		return Result{}, err
-	}
-	if found {
-		if prev.fromID != fromID || prev.toID != toID || prev.amount != sp.amount {
-			return Result{}, ErrRefConflict
-		}
-		return Result{TransferID: prev.id, Balance: userAcct.Balance, Replayed: true}, tx.Commit()
-	}
-
-	entries, err := PlanTransfer(accts[fromID], accts[toID], sp.amount)
-	if err != nil {
-		return Result{}, err
-	}
-	r, err := tx.ExecContext(ctx,
-		`INSERT INTO transfers (type, ref, from_account_id, to_account_id, amount) VALUES (?, ?, ?, ?, ?)`,
-		sp.typ, sp.ref, fromID, toID, sp.amount)
-	if err != nil {
-		return Result{}, err
-	}
-	transferID, err := r.LastInsertId()
-	if err != nil {
-		return Result{}, err
-	}
-	balance := userAcct.Balance
-	for _, e := range entries {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO ledger_entries (transfer_id, account_id, amount) VALUES (?, ?, ?)`,
-			transferID, e.AccountID, e.Amount); err != nil {
-			return Result{}, err
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE accounts SET balance = balance + ? WHERE id = ?`, e.Amount, e.AccountID); err != nil {
-			return Result{}, err
-		}
-		if e.AccountID == userAcct.ID {
-			balance += e.Amount
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Result{}, err
-	}
-	return Result{TransferID: transferID, Balance: balance}, nil
-}
-
-func accountID(ctx context.Context, tx *sql.Tx, o Owner) (int64, error) {
-	var id int64
-	err := tx.QueryRowContext(ctx,
-		`SELECT id FROM accounts WHERE owner_type = ? AND owner_id = ?`, o.Type, o.ID).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrAccountNotFound
-	}
-	return id, err
-}
-
-// lockAccounts row-locks both accounts in ascending id order, so two
-// transfers touching the same pair of accounts cannot deadlock.
-func lockAccounts(ctx context.Context, tx *sql.Tx, a, b int64) (map[int64]Account, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id, owner_type, owner_id, balance FROM accounts WHERE id IN (?, ?) ORDER BY id FOR UPDATE`, a, b)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[int64]Account, 2)
-	for rows.Next() {
-		var acc Account
-		if err := rows.Scan(&acc.ID, &acc.Owner.Type, &acc.Owner.ID, &acc.Balance); err != nil {
-			return nil, err
-		}
-		out[acc.ID] = acc
-	}
-	return out, rows.Err()
-}
-
-type storedTransfer struct{ id, fromID, toID, amount int64 }
-
-func findTransfer(ctx context.Context, tx *sql.Tx, typ TransferType, ref string) (storedTransfer, bool, error) {
-	var t storedTransfer
-	err := tx.QueryRowContext(ctx,
-		`SELECT id, from_account_id, to_account_id, amount FROM transfers WHERE type = ? AND ref = ?`, typ, ref).
-		Scan(&t.id, &t.fromID, &t.toID, &t.amount)
-	if errors.Is(err, sql.ErrNoRows) {
-		return t, false, nil
-	}
-	return t, err == nil, err
-}
-
-func (s *Service) GetBalance(ctx context.Context, userID string) (int64, error) {
+// Balance returns the owner's balance.
+func (r *Repository) Balance(ctx context.Context, owner domain.Owner) (int64, error) {
 	var b int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT balance FROM accounts WHERE owner_type = ? AND owner_id = ?`, OwnerUser, userID).Scan(&b)
+	err := r.db.QueryRowContext(ctx,
+		`SELECT balance FROM accounts WHERE owner_type = ? AND owner_id = ?`, owner.Type, owner.ID).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrAccountNotFound
+		return 0, domain.ErrAccountNotFound
 	}
 	return b, err
 }
 
-func (s *Service) ListTransactions(ctx context.Context, userID string, limit int) ([]Transaction, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 20
-	}
-	rows, err := s.db.QueryContext(ctx,
+// Transactions returns the owner's latest ledger entries, newest first.
+func (r *Repository) Transactions(ctx context.Context, owner domain.Owner, limit int) ([]domain.Transaction, error) {
+	rows, err := r.db.QueryContext(ctx,
 		`SELECT t.id, t.type, t.ref, e.amount, t.created_at
 		   FROM accounts a
 		   JOIN ledger_entries e ON e.account_id = a.id
 		   JOIN transfers t ON t.id = e.transfer_id
 		  WHERE a.owner_type = ? AND a.owner_id = ?
 		  ORDER BY e.id DESC
-		  LIMIT ?`, OwnerUser, userID, limit)
+		  LIMIT ?`, owner.Type, owner.ID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Transaction
+	var out []domain.Transaction
 	for rows.Next() {
-		var tr Transaction
+		var tr domain.Transaction
 		if err := rows.Scan(&tr.TransferID, &tr.Type, &tr.Ref, &tr.Amount, &tr.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -2853,42 +3092,136 @@ func (s *Service) ListTransactions(ctx context.Context, userID string, limit int
 	return out, rows.Err()
 }
 
-// CheckLedger publishes the sum of all balances; it must always be 0.
-func (s *Service) CheckLedger(ctx context.Context) error {
+// SumBalances returns the sum of every account balance.
+func (r *Repository) SumBalances(ctx context.Context) (int64, error) {
 	var sum int64
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT CAST(COALESCE(SUM(balance), 0) AS SIGNED) FROM accounts`).Scan(&sum); err != nil {
+	err := r.db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(balance), 0) AS SIGNED) FROM accounts`).Scan(&sum)
+	return sum, err
+}
+
+// InTx runs fn in one transaction and commits only if fn returns nil.
+func (r *Repository) InTx(ctx context.Context, fn func(usecase.Tx) error) error {
+	sqlTx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	s.metrics.imbalance.Set(float64(sum))
-	return nil
+	if err := fn(tx{sqlTx}); err != nil {
+		_ = sqlTx.Rollback()
+		return err
+	}
+	return sqlTx.Commit()
+}
+
+type tx struct {
+	tx *sql.Tx
+}
+
+func (t tx) AccountID(ctx context.Context, o domain.Owner) (int64, error) {
+	var id int64
+	err := t.tx.QueryRowContext(ctx,
+		`SELECT id FROM accounts WHERE owner_type = ? AND owner_id = ?`, o.Type, o.ID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, domain.ErrAccountNotFound
+	}
+	return id, err
+}
+
+func (t tx) LockAccounts(ctx context.Context, a, b int64) (map[int64]domain.Account, error) {
+	rows, err := t.tx.QueryContext(ctx,
+		`SELECT id, owner_type, owner_id, balance FROM accounts WHERE id IN (?, ?) ORDER BY id FOR UPDATE`, a, b)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]domain.Account, 2)
+	for rows.Next() {
+		var acc domain.Account
+		if err := rows.Scan(&acc.ID, &acc.Owner.Type, &acc.Owner.ID, &acc.Balance); err != nil {
+			return nil, err
+		}
+		out[acc.ID] = acc
+	}
+	return out, rows.Err()
+}
+
+func (t tx) FindTransfer(ctx context.Context, typ domain.TransferType, ref string) (domain.Transfer, bool, error) {
+	tr := domain.Transfer{Type: typ, Ref: ref}
+	err := t.tx.QueryRowContext(ctx,
+		`SELECT id, from_account_id, to_account_id, amount FROM transfers WHERE type = ? AND ref = ?`, typ, ref).
+		Scan(&tr.ID, &tr.FromID, &tr.ToID, &tr.Amount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Transfer{}, false, nil
+	}
+	return tr, err == nil, err
+}
+
+func (t tx) SaveTransfer(ctx context.Context, tr domain.Transfer, entries []domain.Entry) (int64, error) {
+	res, err := t.tx.ExecContext(ctx,
+		`INSERT INTO transfers (type, ref, from_account_id, to_account_id, amount) VALUES (?, ?, ?, ?, ?)`,
+		tr.Type, tr.Ref, tr.FromID, tr.ToID, tr.Amount)
+	if mysqlx.IsDuplicateKey(err) {
+		return 0, usecase.ErrDuplicateRef
+	}
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range entries {
+		if _, err := t.tx.ExecContext(ctx,
+			`INSERT INTO ledger_entries (transfer_id, account_id, amount) VALUES (?, ?, ?)`, id, e.AccountID, e.Amount); err != nil {
+			return 0, err
+		}
+		if _, err := t.tx.ExecContext(ctx,
+			`UPDATE accounts SET balance = balance + ? WHERE id = ?`, e.Amount, e.AccountID); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
 }
 ```
 
-- [ ] **Step 9: Run all wallet tests**
+- [ ] **Step 14: Run all wallet tests**
 
-Run: `go mod tidy && go test ./internal/wallet/ && make test-integration`
-Expected: PASS (integration tests run, not skipped — check with `-v` if unsure).
+Run: `go mod tidy && go test ./internal/wallet/... && make test-integration`
+Expected: PASS. The integration tests must actually run, not skip; confirm with `-v` if unsure.
 
-- [ ] **Step 10: Checkpoint** — `git status` shows only this task's files. Do not commit yet: the phase is committed once at its gate.
+- [ ] **Step 15: Checkpoint** — `git status` shows only this task's files. Do not commit yet: the phase is committed once at its gate.
 
 ---
 
 ### Task 10: wallet-svc gRPC adapter and binary
 
 **Files:**
-- Create: `internal/wallet/grpc.go`, `cmd/wallet-svc/main.go`
-- Test: `internal/wallet/grpc_test.go`
+- Create: `internal/wallet/adapter/grpc/server.go`, `cmd/wallet-svc/main.go`
+- Test: `internal/wallet/adapter/grpc/server_test.go`
 
 **Interfaces:**
-- Consumes: wallet `Service` (Task 9), `apierr`, `grpcx`, `runner`, `config`, `mysqlx`, `obs`
-- Produces: `wallet.NewGRPCServer(svc *Service, log *slog.Logger) *GRPCServer` implementing `walletv1.WalletServiceServer`; binary `cmd/wallet-svc` with env `SERVICE_NAME`, `MYSQL_DSN` (required), `GRPC_ADDR` (:9090), `HTTP_ADDR` (:8080), `LEDGER_CHECK_INTERVAL` (30s).
-- Error mapping: `ErrInvalidArgument`→InvalidArgument/`INVALID_ARGUMENT`, `ErrInsufficientFunds`→FailedPrecondition/`INSUFFICIENT_FUNDS`, `ErrAccountNotFound`→NotFound/`ACCOUNT_NOT_FOUND`, `ErrRefConflict`→AlreadyExists/`REF_CONFLICT`, else `apierr.Unexpected`.
+- Consumes: `usecase.Service`, `domain` errors (Task 9), plus `apierr`, `grpcx`, `runner`, `config`, `mysqlx`, `obs`.
+- Produces:
+  - `grpc.NewServer(svc *usecase.Service, log *slog.Logger) *Server`, which implements `walletv1.WalletServiceServer`. Importers alias the package as `walletgrpc`.
+  - Binary `cmd/wallet-svc`, configured by env:
+    - `SERVICE_NAME`
+    - `MYSQL_DSN` (required)
+    - `GRPC_ADDR` (default `:9090`)
+    - `HTTP_ADDR` (default `:8080`)
+    - `LEDGER_CHECK_INTERVAL` (default `30s`)
+- Error mapping (domain error → gRPC code / apierr reason):
 
-- [ ] **Step 1: Write the failing test** `internal/wallet/grpc_test.go`
+| Domain error | gRPC code | Reason |
+|---|---|---|
+| `ErrInvalidArgument` | InvalidArgument | `INVALID_ARGUMENT` |
+| `ErrInsufficientFunds` | FailedPrecondition | `INSUFFICIENT_FUNDS` |
+| `ErrAccountNotFound` | NotFound | `ACCOUNT_NOT_FOUND` |
+| `ErrRefConflict` | AlreadyExists | `REF_CONFLICT` |
+| anything else | `apierr.Unexpected` | — |
+
+- [ ] **Step 1: Write the failing test** `internal/wallet/adapter/grpc/server_test.go`
 
 ```go
-package wallet
+package grpc
 
 import (
 	"context"
@@ -2900,23 +3233,24 @@ import (
 	"google.golang.org/grpc/status"
 
 	"paylens/internal/platform/apierr"
+	"paylens/internal/wallet/domain"
 )
 
 func TestToStatus(t *testing.T) {
-	g := NewGRPCServer(nil, slog.New(slog.DiscardHandler))
+	s := NewServer(nil, slog.New(slog.DiscardHandler))
 	tests := []struct {
 		err    error
 		code   codes.Code
 		reason string
 	}{
-		{ErrInvalidArgument, codes.InvalidArgument, apierr.InvalidArgument},
-		{ErrInsufficientFunds, codes.FailedPrecondition, apierr.InsufficientFunds},
-		{ErrAccountNotFound, codes.NotFound, apierr.AccountNotFound},
-		{ErrRefConflict, codes.AlreadyExists, apierr.RefConflict},
+		{domain.ErrInvalidArgument, codes.InvalidArgument, apierr.InvalidArgument},
+		{domain.ErrInsufficientFunds, codes.FailedPrecondition, apierr.InsufficientFunds},
+		{domain.ErrAccountNotFound, codes.NotFound, apierr.AccountNotFound},
+		{domain.ErrRefConflict, codes.AlreadyExists, apierr.RefConflict},
 		{errors.New("sql: boom"), codes.Internal, ""},
 	}
 	for _, tt := range tests {
-		err := g.toStatus(context.Background(), tt.err)
+		err := s.toStatus(context.Background(), tt.err)
 		if status.Code(err) != tt.code || apierr.ReasonOf(err) != tt.reason {
 			t.Errorf("toStatus(%v) = %v / %q", tt.err, status.Code(err), apierr.ReasonOf(err))
 		}
@@ -2926,13 +3260,14 @@ func TestToStatus(t *testing.T) {
 
 - [ ] **Step 2: Run to verify it fails**
 
-Run: `go test ./internal/wallet/ -run TestToStatus`
-Expected: FAIL — `undefined: NewGRPCServer`.
+Run: `go test ./internal/wallet/adapter/grpc/`
+Expected: FAIL — `undefined: NewServer`.
 
-- [ ] **Step 3: Implement `internal/wallet/grpc.go`**
+- [ ] **Step 3: Implement `internal/wallet/adapter/grpc/server.go`**
 
 ```go
-package wallet
+// Package grpc exposes the wallet use cases as walletv1.WalletService.
+package grpc
 
 import (
 	"context"
@@ -2944,64 +3279,68 @@ import (
 
 	walletv1 "paylens/gen/paylens/wallet/v1"
 	"paylens/internal/platform/apierr"
+	"paylens/internal/wallet/domain"
+	"paylens/internal/wallet/usecase"
 )
 
-type GRPCServer struct {
+// Server implements walletv1.WalletServiceServer.
+type Server struct {
 	walletv1.UnimplementedWalletServiceServer
-	svc *Service
+	svc *usecase.Service
 	log *slog.Logger
 }
 
-func NewGRPCServer(svc *Service, log *slog.Logger) *GRPCServer {
-	return &GRPCServer{svc: svc, log: log}
+// NewServer returns a Server backed by svc.
+func NewServer(svc *usecase.Service, log *slog.Logger) *Server {
+	return &Server{svc: svc, log: log}
 }
 
 // SYSTEM accounts are seeded, never opened over the API.
-var ownerTypes = map[walletv1.OwnerType]OwnerType{
-	walletv1.OwnerType_OWNER_TYPE_USER:     OwnerUser,
-	walletv1.OwnerType_OWNER_TYPE_MERCHANT: OwnerMerchant,
+var ownerTypes = map[walletv1.OwnerType]domain.OwnerType{
+	walletv1.OwnerType_OWNER_TYPE_USER:     domain.OwnerUser,
+	walletv1.OwnerType_OWNER_TYPE_MERCHANT: domain.OwnerMerchant,
 }
 
-func (g *GRPCServer) OpenAccount(ctx context.Context, req *walletv1.OpenAccountRequest) (*walletv1.OpenAccountResponse, error) {
+func (s *Server) OpenAccount(ctx context.Context, req *walletv1.OpenAccountRequest) (*walletv1.OpenAccountResponse, error) {
 	t, ok := ownerTypes[req.GetOwnerType()]
 	if !ok {
-		return nil, g.toStatus(ctx, ErrInvalidArgument)
+		return nil, s.toStatus(ctx, domain.ErrInvalidArgument)
 	}
-	id, err := g.svc.OpenAccount(ctx, Owner{t, req.GetOwnerId()})
+	id, err := s.svc.OpenAccount(ctx, domain.Owner{Type: t, ID: req.GetOwnerId()})
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &walletv1.OpenAccountResponse{AccountId: id}, nil
 }
 
-func (g *GRPCServer) Topup(ctx context.Context, req *walletv1.TopupRequest) (*walletv1.TopupResponse, error) {
-	r, err := g.svc.Topup(ctx, req.GetUserId(), req.GetAmount(), req.GetRef())
+func (s *Server) Topup(ctx context.Context, req *walletv1.TopupRequest) (*walletv1.TopupResponse, error) {
+	r, err := s.svc.Topup(ctx, req.GetUserId(), req.GetAmount(), req.GetRef())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &walletv1.TopupResponse{TransferId: r.TransferID, Balance: r.Balance}, nil
 }
 
-func (g *GRPCServer) Pay(ctx context.Context, req *walletv1.PayRequest) (*walletv1.PayResponse, error) {
-	r, err := g.svc.Pay(ctx, req.GetUserId(), req.GetAppId(), req.GetAmount(), req.GetRef())
+func (s *Server) Pay(ctx context.Context, req *walletv1.PayRequest) (*walletv1.PayResponse, error) {
+	r, err := s.svc.Pay(ctx, req.GetUserId(), req.GetAppId(), req.GetAmount(), req.GetRef())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &walletv1.PayResponse{TransferId: r.TransferID, Balance: r.Balance}, nil
 }
 
-func (g *GRPCServer) GetBalance(ctx context.Context, req *walletv1.GetBalanceRequest) (*walletv1.GetBalanceResponse, error) {
-	b, err := g.svc.GetBalance(ctx, req.GetUserId())
+func (s *Server) GetBalance(ctx context.Context, req *walletv1.GetBalanceRequest) (*walletv1.GetBalanceResponse, error) {
+	b, err := s.svc.GetBalance(ctx, req.GetUserId())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &walletv1.GetBalanceResponse{Balance: b, Currency: "VND"}, nil
 }
 
-func (g *GRPCServer) ListTransactions(ctx context.Context, req *walletv1.ListTransactionsRequest) (*walletv1.ListTransactionsResponse, error) {
-	txs, err := g.svc.ListTransactions(ctx, req.GetUserId(), int(req.GetLimit()))
+func (s *Server) ListTransactions(ctx context.Context, req *walletv1.ListTransactionsRequest) (*walletv1.ListTransactionsResponse, error) {
+	txs, err := s.svc.ListTransactions(ctx, req.GetUserId(), int(req.GetLimit()))
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	out := make([]*walletv1.Transaction, 0, len(txs))
 	for _, t := range txs {
@@ -3016,28 +3355,28 @@ func (g *GRPCServer) ListTransactions(ctx context.Context, req *walletv1.ListTra
 	return &walletv1.ListTransactionsResponse{Transactions: out}, nil
 }
 
-func (g *GRPCServer) toStatus(ctx context.Context, err error) error {
+func (s *Server) toStatus(ctx context.Context, err error) error {
 	switch {
-	case errors.Is(err, ErrInvalidArgument):
+	case errors.Is(err, domain.ErrInvalidArgument):
 		return apierr.New(codes.InvalidArgument, apierr.InvalidArgument, err.Error())
-	case errors.Is(err, ErrInsufficientFunds):
+	case errors.Is(err, domain.ErrInsufficientFunds):
 		return apierr.New(codes.FailedPrecondition, apierr.InsufficientFunds, err.Error())
-	case errors.Is(err, ErrAccountNotFound):
+	case errors.Is(err, domain.ErrAccountNotFound):
 		return apierr.New(codes.NotFound, apierr.AccountNotFound, err.Error())
-	case errors.Is(err, ErrRefConflict):
+	case errors.Is(err, domain.ErrRefConflict):
 		return apierr.New(codes.AlreadyExists, apierr.RefConflict, err.Error())
 	default:
-		return apierr.Unexpected(ctx, g.log, err)
+		return apierr.Unexpected(ctx, s.log, err)
 	}
 }
 ```
 
 - [ ] **Step 4: Run test**
 
-Run: `go test ./internal/wallet/ -run TestToStatus`
+Run: `go test ./internal/wallet/adapter/grpc/`
 Expected: PASS.
 
-- [ ] **Step 5: Implement `cmd/wallet-svc/main.go`**
+- [ ] **Step 5: Implement `cmd/wallet-svc/main.go`** (composition root)
 
 ```go
 package main
@@ -3055,7 +3394,10 @@ import (
 	"paylens/internal/platform/mysqlx"
 	"paylens/internal/platform/obs"
 	"paylens/internal/platform/runner"
-	"paylens/internal/wallet"
+	walletgrpc "paylens/internal/wallet/adapter/grpc"
+	walletmysql "paylens/internal/wallet/adapter/mysql"
+	"paylens/internal/wallet/adapter/prom"
+	"paylens/internal/wallet/usecase"
 )
 
 type settings struct {
@@ -3090,9 +3432,9 @@ func run() error {
 	}
 	defer db.Close()
 
-	svc := wallet.NewService(db, wallet.NewMetrics(tel.Registry))
+	svc := usecase.NewService(walletmysql.NewRepository(db), prom.New(tel.Registry))
 	gs := grpcx.NewServer(tel)
-	walletv1.RegisterWalletServiceServer(gs, wallet.NewGRPCServer(svc, tel.Logger))
+	walletv1.RegisterWalletServiceServer(gs, walletgrpc.NewServer(svc, tel.Logger))
 	admin := &http.Server{Addr: cfg.HTTPAddr, Handler: obs.AdminHandler(tel, db.PingContext), ReadHeaderTimeout: 5 * time.Second}
 
 	return runner.Run(ctx, tel.Logger,
@@ -3126,7 +3468,13 @@ buf curl --protocol grpc --http2-prior-knowledge \
 curl -s localhost:18083/metrics | grep -E '^paylens_(ledger_imbalance|transfers_total)'
 curl -s localhost:18083/readyz
 ```
-Expected: an `accountId`, a topup with `"balance": "5000"`, `paylens_ledger_imbalance 0`, `paylens_transfers_total{result="ok",type="TOPUP"} 1`, `ok`. Stop the process (Ctrl-C) and confirm a clean "shutting down" log line.
+Expected:
+- OpenAccount returns an `accountId`.
+- Topup returns `"balance": "5000"`.
+- `/metrics` shows `paylens_ledger_imbalance 0` and `paylens_transfers_total{result="ok",type="TOPUP"} 1`.
+- `/readyz` returns `ok`.
+
+Stop the process (Ctrl-C) and confirm it logs a clean "shutting down" line.
 
 - [ ] **Step 7: Checkpoint** — `git status` shows only this task's files. Do not commit yet: the phase is committed once at its gate.
 
@@ -5660,4 +6008,4 @@ Expected: all green.
 ## Self-review notes (for the plan author)
 
 - Spec coverage for Plan 1: §2.1 API (all routes), §2.2 four services, §2.3 double-entry + imbalance gauge, §2.4 MySQL, §3.1 metrics/traces/logs plumbing (exporters wait for Plan 2's collector), §3.4 conventions and business metrics except Kafka/webhook ones, §4 structure, §5 error handling (outbox gap is Plan 2), §7 unit + integration + smoke. Deferred to Plan 2/3 by design: Kafka/RabbitMQ/notification/merchant-mock, observability containers, dashboards, alerts, promtool, k6, roadmap doc, `docs/conventions.md`.
-- Names cross-checked: `apierr.*` reasons, `obs.ExemplarLabels`, `grpcx.Server.Health`, `runner.GRPC`, `wallet.NewGRPCServer(svc, log)`, `payment.ErrOrderFinalized` mapping from wallet `REF_CONFLICT`, gateway `sub*` constants used in tests.
+- Names cross-checked: `apierr.*` reasons, `obs.ExemplarLabels`, `grpcx.Server.Health`, `runner.GRPC`, `walletgrpc.NewServer(svc, log)`, `payment.ErrOrderFinalized` mapping from wallet `REF_CONFLICT`, gateway `sub*` constants used in tests.
