@@ -25,20 +25,11 @@
   - `internal/<svc>/adapter/{grpc,mysql,<dep>client}`: inbound and outbound adapters that implement or call the ports.
   - `cmd/<svc>/main.go` is the composition root and the only place adapters are wired.
   - `internal/platform/*` holds shared infrastructure libraries.
-  - Phase C (Tasks 9–10) is already written in this layout.
-  - Tasks 11–13 still show the old flat layout. Re-write each one to the map below at the start of its phase, keeping the same behaviour and tests:
+  - Tasks 9–12 are written in this layout.
+  - Task 13 still shows the old flat layout. Re-write it to the map below at the start of Phase E, keeping the same behaviour and tests:
 
     | Old file | New location |
     |---|---|
-    | `internal/user/user.go` (User, validation, lockout rule, errors) | `internal/user/domain/user.go` |
-    | Register/Login logic | `internal/user/usecase/service.go`, with ports `Repository`, `WalletClient`, `TokenIssuer` (satisfied by `*authjwt.Issuer`) and `Metrics` in `usecase/ports.go` |
-    | `store.go` | `internal/user/adapter/mysql/repository.go` |
-    | `walletclient.go` | `internal/user/adapter/walletclient/client.go` |
-    | `metrics.go` | `internal/user/adapter/prom/metrics.go` |
-    | `grpc.go` | `internal/user/adapter/grpc/server.go` |
-    | `internal/payment/order.go` (status machine, `app_trans_id` rule) | `internal/payment/domain/order.go` |
-    | `service.go` | `internal/payment/usecase/{ports.go,service.go}` |
-    | `store.go`, `walletclient.go`, `metrics.go`, `grpc.go` | `internal/payment/adapter/{mysql,walletclient,prom,grpc}/` |
     | `internal/gateway/*` | `internal/gateway/adapter/http/` (router, MAC/JWT middleware, handlers, response mapping) and `internal/gateway/adapter/prom/`. The gateway owns no business rules, so it has no domain or usecase layer. |
 - **Comments:** do not over-comment.
   - Give each exported function a short doc comment saying what it does.
@@ -3487,24 +3478,182 @@ Stop the process (Ctrl-C) and confirm it logs a clean "shutting down" line.
 ### Task 11: user-svc — registration, login lockout, JWT
 
 **Files:**
-- Create: `internal/user/user.go`, `internal/user/store.go`, `internal/user/walletclient.go`, `internal/user/metrics.go`, `internal/user/grpc.go`, `cmd/user-svc/main.go`
-- Test: `internal/user/user_test.go`
+- Create:
+  - `internal/user/domain/user.go`
+  - `internal/user/usecase/ports.go`, `internal/user/usecase/service.go`
+  - `internal/user/adapter/mysql/repository.go`
+  - `internal/user/adapter/walletclient/client.go`
+  - `internal/user/adapter/prom/metrics.go`
+  - `internal/user/adapter/grpc/server.go`
+  - `cmd/user-svc/main.go`
+- Test: `internal/user/domain/user_test.go`, `internal/user/usecase/service_test.go`, `internal/user/adapter/grpc/server_test.go`
+
+**Layering:**
+- `domain` imports only the standard library.
+- `usecase` imports `domain` and bcrypt (a pure hashing library with no I/O), and declares the ports `Repository`, `WalletClient`, `TokenIssuer` and `Metrics`. `*authjwt.Issuer` satisfies `TokenIssuer` as it is.
+- The adapters implement the ports, and `cmd/user-svc` wires them together.
 
 **Interfaces:**
-- Consumes: `walletv1.WalletServiceClient`, `authjwt.Issuer`, `apierr`, `mysqlx`, `grpcx`, `runner`, `config`, `obs`
+- Consumes: `walletv1.WalletServiceClient`, `authjwt.Issuer`, `apierr`, `mysqlx`, `grpcx`, `runner`, `config`, `obs`.
 - Produces:
-  - `user.User{ID, Phone, Name, PasswordHash, Status string; FailedLogins int; CreatedAt time.Time}`; `StatusActive="ACTIVE"`, `StatusLocked="LOCKED"`, `MaxFailedLogins=5`
-  - errors `ErrInvalidArgument, ErrPhoneTaken, ErrInvalidCredentials, ErrAccountLocked, ErrNotFound`
-  - `Store` interface (below), `NewSQLStore(db *sql.DB) *SQLStore`, `NewWalletClient(c walletv1.WalletServiceClient) *WalletClient`
-  - `NewService(store Store, wallet WalletOpener, tokens TokenIssuer, m *Metrics, bcryptCost int) (*Service, error)`; `Register(ctx, phone, name, password) (User, error)`, `Login(ctx, phone, password) (token string, expiresAt time.Time, err error)`, `Get(ctx, id) (User, error)`
-  - `NewGRPCServer(svc *Service, log *slog.Logger) *GRPCServer` (userv1.UserServiceServer)
-  - metrics `paylens_logins_total{result}` (success|invalid_credentials|locked|error), `paylens_account_locked_total`
-  - binary env: `MYSQL_DSN`, `WALLET_ADDR`, `JWT_PRIVATE_KEY_PATH` (required), `JWT_TTL` (15m), `BCRYPT_COST` (10), `GRPC_ADDR` (:9090)
+  - `domain`:
+    - `User{ID, Phone, Name, PasswordHash, Status string; FailedLogins int; CreatedAt time.Time}`
+    - constants `StatusActive="ACTIVE"`, `StatusLocked="LOCKED"`, `MaxFailedLogins=5`
+    - errors `ErrInvalidArgument`, `ErrPhoneTaken`, `ErrInvalidCredentials`, `ErrAccountLocked`, `ErrNotFound`
+    - `ValidateRegistration(phone, name, password string) (trimmedName string, err error)`
+  - `usecase`:
+    - ports `Repository`, `WalletClient`, `TokenIssuer`, `Metrics` (exact signatures in Step 5)
+    - login result labels `LoginSuccess="success"`, `LoginInvalidCredentials="invalid_credentials"`, `LoginLocked="locked"`, `LoginError="error"`
+    - `NewService(repo Repository, wallet WalletClient, tokens TokenIssuer, m Metrics, bcryptCost int) (*Service, error)`
+    - `Service` methods: `Register(ctx, phone, name, password) (domain.User, error)`, `Login(ctx, phone, password) (token string, expiresAt time.Time, err error)`, `Get(ctx, id) (domain.User, error)`
+  - `adapter/mysql.NewRepository(db *sql.DB) *Repository`
+  - `adapter/walletclient.New(c walletv1.WalletServiceClient) *Client`
+  - `adapter/prom.New(reg prometheus.Registerer) *Metrics`, with metrics `paylens_logins_total{result}` and `paylens_account_locked_total`
+  - `adapter/grpc.NewServer(svc *usecase.Service, log *slog.Logger) *Server`, which implements `userv1.UserServiceServer`; import it as `usergrpc`
+  - Binary env: `MYSQL_DSN`, `WALLET_ADDR` and `JWT_PRIVATE_KEY_PATH` (all required); `JWT_TTL` (default `15m`), `BCRYPT_COST` (default `10`), `GRPC_ADDR` (default `:9090`)
 
-- [ ] **Step 1: Write the failing test** `internal/user/user_test.go`
+- [ ] **Step 1: Write the failing domain test** `internal/user/domain/user_test.go`
 
 ```go
-package user
+package domain
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestValidateRegistration(t *testing.T) {
+	tests := []struct {
+		phone, name, password string
+		wantName              string
+		wantErr               error
+	}{
+		{"0901234567", "  An  ", "secret123", "An", nil},
+		{"09012345678", "An", "secret123", "An", nil},
+		{"123", "An", "secret123", "", ErrInvalidArgument},
+		{"0901234567", " ", "secret123", "", ErrInvalidArgument},
+		{"0901234567", "An", "short", "", ErrInvalidArgument},
+		{"0901234567", "An", strings.Repeat("x", 73), "", ErrInvalidArgument},
+	}
+	for _, tt := range tests {
+		name, err := ValidateRegistration(tt.phone, tt.name, tt.password)
+		if !errors.Is(err, tt.wantErr) || name != tt.wantName {
+			t.Errorf("ValidateRegistration(%q, %q) = %q, %v", tt.phone, tt.name, name, err)
+		}
+	}
+}
+```
+
+- [ ] **Step 2: Run to verify it fails**
+
+Run: `go test ./internal/user/domain/`
+Expected: FAIL — `undefined: ValidateRegistration`.
+
+- [ ] **Step 3: Implement `internal/user/domain/user.go`**
+
+```go
+// Package domain holds wallet-user rules: registration input, account
+// status and the login lockout threshold.
+package domain
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	StatusActive    = "ACTIVE"
+	StatusLocked    = "LOCKED"
+	MaxFailedLogins = 5
+)
+
+// User is a wallet user.
+type User struct {
+	ID           string
+	Phone        string
+	Name         string
+	PasswordHash string
+	Status       string
+	FailedLogins int
+	CreatedAt    time.Time
+}
+
+var (
+	ErrInvalidArgument    = errors.New("invalid argument")
+	ErrPhoneTaken         = errors.New("phone already registered")
+	ErrInvalidCredentials = errors.New("invalid phone or password")
+	ErrAccountLocked      = errors.New("account locked")
+	ErrNotFound           = errors.New("user not found")
+)
+
+// Vietnamese mobile numbers: leading 0 + 9 or 10 digits.
+var phonePattern = regexp.MustCompile(`^0\d{9,10}$`)
+
+// ValidateRegistration checks the sign-up input and returns the trimmed name.
+func ValidateRegistration(phone, name, password string) (string, error) {
+	name = strings.TrimSpace(name)
+	// bcrypt only uses the first 72 bytes; reject longer passwords.
+	if !phonePattern.MatchString(phone) || name == "" || len(password) < 6 || len(password) > 72 {
+		return "", ErrInvalidArgument
+	}
+	return name, nil
+}
+```
+
+- [ ] **Step 4: Run domain tests**
+
+Run: `go test ./internal/user/domain/`
+Expected: PASS.
+
+- [ ] **Step 5: Write the ports** `internal/user/usecase/ports.go`
+
+```go
+package usecase
+
+import (
+	"context"
+	"time"
+
+	"paylens/internal/user/domain"
+)
+
+// Repository persists users. Missing users are reported as domain.ErrNotFound
+// and a taken phone as domain.ErrPhoneTaken.
+type Repository interface {
+	// CreateWith inserts u and commits only if afterInsert succeeds.
+	CreateWith(ctx context.Context, u domain.User, afterInsert func(context.Context) error) error
+	ByPhone(ctx context.Context, phone string) (domain.User, error)
+	ByID(ctx context.Context, id string) (domain.User, error)
+	// RecordLoginFailure increments the counter atomically, locks the user
+	// once it reaches max, and returns the resulting status.
+	RecordLoginFailure(ctx context.Context, id string, max int) (string, error)
+	ResetLoginFailures(ctx context.Context, id string) error
+}
+
+// WalletClient opens the user's wallet account.
+type WalletClient interface {
+	OpenUserAccount(ctx context.Context, userID string) error
+}
+
+// TokenIssuer issues access tokens.
+type TokenIssuer interface {
+	Issue(userID string) (string, time.Time, error)
+}
+
+// Metrics records login outcomes.
+type Metrics interface {
+	Login(result string)
+	AccountLocked()
+}
+```
+
+- [ ] **Step 6: Write the failing use-case test** `internal/user/usecase/service_test.go`
+
+```go
+package usecase
 
 import (
 	"context"
@@ -3513,20 +3662,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/crypto/bcrypt"
+
+	"paylens/internal/user/domain"
 )
 
-type fakeStore struct {
+type fakeRepo struct {
 	mu    sync.Mutex
-	users map[string]User // by phone
+	users map[string]domain.User // by phone
 }
 
-func (f *fakeStore) CreateWith(ctx context.Context, u User, after func(context.Context) error) error {
+func (f *fakeRepo) CreateWith(ctx context.Context, u domain.User, after func(context.Context) error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.users[u.Phone]; ok {
-		return ErrPhoneTaken
+		return domain.ErrPhoneTaken
 	}
 	if err := after(ctx); err != nil {
 		return err // not stored: mimics rollback
@@ -3535,17 +3685,17 @@ func (f *fakeStore) CreateWith(ctx context.Context, u User, after func(context.C
 	return nil
 }
 
-func (f *fakeStore) ByPhone(_ context.Context, phone string) (User, error) {
+func (f *fakeRepo) ByPhone(_ context.Context, phone string) (domain.User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	u, ok := f.users[phone]
 	if !ok {
-		return User{}, ErrNotFound
+		return domain.User{}, domain.ErrNotFound
 	}
 	return u, nil
 }
 
-func (f *fakeStore) ByID(_ context.Context, id string) (User, error) {
+func (f *fakeRepo) ByID(_ context.Context, id string) (domain.User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, u := range f.users {
@@ -3553,26 +3703,26 @@ func (f *fakeStore) ByID(_ context.Context, id string) (User, error) {
 			return u, nil
 		}
 	}
-	return User{}, ErrNotFound
+	return domain.User{}, domain.ErrNotFound
 }
 
-func (f *fakeStore) RecordLoginFailure(_ context.Context, id string, max int) (string, error) {
+func (f *fakeRepo) RecordLoginFailure(_ context.Context, id string, max int) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for p, u := range f.users {
 		if u.ID == id {
 			u.FailedLogins++
 			if u.FailedLogins >= max {
-				u.Status = StatusLocked
+				u.Status = domain.StatusLocked
 			}
 			f.users[p] = u
 			return u.Status, nil
 		}
 	}
-	return "", ErrNotFound
+	return "", domain.ErrNotFound
 }
 
-func (f *fakeStore) ResetLoginFailures(_ context.Context, id string) error {
+func (f *fakeRepo) ResetLoginFailures(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for p, u := range f.users {
@@ -3603,14 +3753,19 @@ func (fakeTokens) Issue(userID string) (string, time.Time, error) {
 	return "token-" + userID, time.Now().Add(time.Minute), nil
 }
 
-func newTestService(t *testing.T, w *fakeWallet) (*Service, *fakeStore) {
+type nopMetrics struct{}
+
+func (nopMetrics) Login(string)   {}
+func (nopMetrics) AccountLocked() {}
+
+func newTestService(t *testing.T, w *fakeWallet) (*Service, *fakeRepo) {
 	t.Helper()
-	store := &fakeStore{users: map[string]User{}}
-	svc, err := NewService(store, w, fakeTokens{}, NewMetrics(prometheus.NewRegistry()), bcrypt.MinCost)
+	repo := &fakeRepo{users: map[string]domain.User{}}
+	svc, err := NewService(repo, w, fakeTokens{}, nopMetrics{}, bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return svc, store
+	return svc, repo
 }
 
 const phone, password = "0901234567", "secret123"
@@ -3622,7 +3777,7 @@ func TestRegisterOpensWallet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u.Status != StatusActive || len(w.opened) != 1 || w.opened[0] != u.ID {
+	if u.Status != domain.StatusActive || len(w.opened) != 1 || w.opened[0] != u.ID {
 		t.Fatalf("user %+v, opened %v", u, w.opened)
 	}
 	if u.PasswordHash == password {
@@ -3631,39 +3786,36 @@ func TestRegisterOpensWallet(t *testing.T) {
 }
 
 func TestRegisterRollsBackWhenWalletFails(t *testing.T) {
-	svc, store := newTestService(t, &fakeWallet{err: errors.New("wallet down")})
+	svc, repo := newTestService(t, &fakeWallet{err: errors.New("wallet down")})
 	if _, err := svc.Register(context.Background(), phone, "An", password); err == nil {
 		t.Fatal("expected error")
 	}
-	if _, err := store.ByPhone(context.Background(), phone); !errors.Is(err, ErrNotFound) {
+	if _, err := repo.ByPhone(context.Background(), phone); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatal("user must not be stored when wallet fails")
 	}
 }
 
-func TestRegisterValidation(t *testing.T) {
+func TestRegisterRejectsInvalidInputAndTakenPhone(t *testing.T) {
 	svc, _ := newTestService(t, &fakeWallet{})
 	ctx := context.Background()
-	cases := [][3]string{{"123", "An", password}, {phone, " ", password}, {phone, "An", "short"}}
-	for _, c := range cases {
-		if _, err := svc.Register(ctx, c[0], c[1], c[2]); !errors.Is(err, ErrInvalidArgument) {
-			t.Errorf("Register(%q) err = %v", c, err)
-		}
+	if _, err := svc.Register(ctx, "123", "An", password); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("invalid phone err = %v", err)
 	}
 	if _, err := svc.Register(ctx, phone, "An", password); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Register(ctx, phone, "Binh", password); !errors.Is(err, ErrPhoneTaken) {
+	if _, err := svc.Register(ctx, phone, "Binh", password); !errors.Is(err, domain.ErrPhoneTaken) {
 		t.Fatalf("duplicate phone err = %v", err)
 	}
 }
 
 func TestLoginIssuesTokenAndResetsFailures(t *testing.T) {
-	svc, store := newTestService(t, &fakeWallet{})
+	svc, repo := newTestService(t, &fakeWallet{})
 	ctx := context.Background()
 	u, _ := svc.Register(ctx, phone, "An", password)
 
 	for range 2 {
-		if _, _, err := svc.Login(ctx, phone, "wrong-pass"); !errors.Is(err, ErrInvalidCredentials) {
+		if _, _, err := svc.Login(ctx, phone, "wrong-pass"); !errors.Is(err, domain.ErrInvalidCredentials) {
 			t.Fatalf("wrong password err = %v", err)
 		}
 	}
@@ -3671,7 +3823,7 @@ func TestLoginIssuesTokenAndResetsFailures(t *testing.T) {
 	if err != nil || tok != "token-"+u.ID {
 		t.Fatalf("login = %q, %v", tok, err)
 	}
-	if got, _ := store.ByPhone(ctx, phone); got.FailedLogins != 0 {
+	if got, _ := repo.ByPhone(ctx, phone); got.FailedLogins != 0 {
 		t.Fatalf("failed logins = %d, want reset to 0", got.FailedLogins)
 	}
 }
@@ -3681,196 +3833,307 @@ func TestLoginLocksAfterMaxFailures(t *testing.T) {
 	ctx := context.Background()
 	_, _ = svc.Register(ctx, phone, "An", password)
 
-	for i := 1; i < MaxFailedLogins; i++ {
-		if _, _, err := svc.Login(ctx, phone, "wrong-pass"); !errors.Is(err, ErrInvalidCredentials) {
+	for i := 1; i < domain.MaxFailedLogins; i++ {
+		if _, _, err := svc.Login(ctx, phone, "wrong-pass"); !errors.Is(err, domain.ErrInvalidCredentials) {
 			t.Fatalf("attempt %d err = %v", i, err)
 		}
 	}
-	if _, _, err := svc.Login(ctx, phone, "wrong-pass"); !errors.Is(err, ErrAccountLocked) {
-		t.Fatalf("attempt %d err = %v, want locked", MaxFailedLogins, err)
+	if _, _, err := svc.Login(ctx, phone, "wrong-pass"); !errors.Is(err, domain.ErrAccountLocked) {
+		t.Fatalf("attempt %d err = %v, want locked", domain.MaxFailedLogins, err)
 	}
-	if _, _, err := svc.Login(ctx, phone, password); !errors.Is(err, ErrAccountLocked) {
+	if _, _, err := svc.Login(ctx, phone, password); !errors.Is(err, domain.ErrAccountLocked) {
 		t.Fatalf("correct password on locked account err = %v", err)
 	}
 }
 
 func TestLoginUnknownPhone(t *testing.T) {
 	svc, _ := newTestService(t, &fakeWallet{})
-	if _, _, err := svc.Login(context.Background(), "0999999999", password); !errors.Is(err, ErrInvalidCredentials) {
+	if _, _, err := svc.Login(context.Background(), "0999999999", password); !errors.Is(err, domain.ErrInvalidCredentials) {
 		t.Fatalf("err = %v", err)
 	}
 }
 ```
 
-- [ ] **Step 2: Run to verify it fails**
+- [ ] **Step 7: Run to verify it fails**
 
-Run: `go test ./internal/user/`
-Expected: FAIL — `undefined: User`.
+Run: `go test ./internal/user/usecase/`
+Expected: FAIL — `undefined: NewService`.
 
-- [ ] **Step 3: Implement `internal/user/user.go`**
+- [ ] **Step 8: Implement `internal/user/usecase/service.go`**
 
 ```go
-// Package user registers wallet users and authenticates them.
-package user
+// Package usecase implements user registration and login on top of the
+// ports declared in ports.go.
+package usecase
 
 import (
 	"context"
 	"errors"
-	"regexp"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
+
+	"paylens/internal/user/domain"
 )
 
+// Login results, used as a bounded metric label.
 const (
-	StatusActive    = "ACTIVE"
-	StatusLocked    = "LOCKED"
-	MaxFailedLogins = 5
+	LoginSuccess            = "success"
+	LoginInvalidCredentials = "invalid_credentials"
+	LoginLocked             = "locked"
+	LoginError              = "error"
 )
 
-type User struct {
-	ID           string
-	Phone        string
-	Name         string
-	PasswordHash string
-	Status       string
-	FailedLogins int
-	CreatedAt    time.Time
-}
-
-var (
-	ErrInvalidArgument    = errors.New("invalid argument")
-	ErrPhoneTaken         = errors.New("phone already registered")
-	ErrInvalidCredentials = errors.New("invalid phone or password")
-	ErrAccountLocked      = errors.New("account locked")
-	ErrNotFound           = errors.New("user not found")
-)
-
-type Store interface {
-	// CreateWith inserts u and commits only if afterInsert succeeds.
-	CreateWith(ctx context.Context, u User, afterInsert func(context.Context) error) error
-	ByPhone(ctx context.Context, phone string) (User, error)
-	ByID(ctx context.Context, id string) (User, error)
-	// RecordLoginFailure increments the counter, locks the user once it
-	// reaches max, and returns the resulting status.
-	RecordLoginFailure(ctx context.Context, id string, max int) (string, error)
-	ResetLoginFailures(ctx context.Context, id string) error
-}
-
-type WalletOpener interface {
-	OpenUserAccount(ctx context.Context, userID string) error
-}
-
-type TokenIssuer interface {
-	Issue(userID string) (string, time.Time, error)
-}
-
+// Service runs user use cases.
 type Service struct {
-	store      Store
-	wallet     WalletOpener
+	repo       Repository
+	wallet     WalletClient
 	tokens     TokenIssuer
-	metrics    *Metrics
+	metrics    Metrics
 	bcryptCost int
 	dummyHash  []byte
 }
 
-func NewService(store Store, wallet WalletOpener, tokens TokenIssuer, m *Metrics, bcryptCost int) (*Service, error) {
+// NewService returns a Service hashing passwords at bcryptCost.
+func NewService(repo Repository, wallet WalletClient, tokens TokenIssuer, m Metrics, bcryptCost int) (*Service, error) {
 	dummy, err := bcrypt.GenerateFromPassword([]byte("paylens-dummy-password"), bcryptCost)
 	if err != nil {
 		return nil, err
 	}
-	return &Service{store: store, wallet: wallet, tokens: tokens, metrics: m, bcryptCost: bcryptCost, dummyHash: dummy}, nil
+	return &Service{repo: repo, wallet: wallet, tokens: tokens, metrics: m, bcryptCost: bcryptCost, dummyHash: dummy}, nil
 }
 
-// Vietnamese mobile numbers: leading 0 + 9 or 10 digits.
-var phonePattern = regexp.MustCompile(`^0\d{9,10}$`)
-
-func (s *Service) Register(ctx context.Context, phone, name, password string) (User, error) {
-	// bcrypt only uses the first 72 bytes; reject longer passwords.
-	if !phonePattern.MatchString(phone) || strings.TrimSpace(name) == "" || len(password) < 6 || len(password) > 72 {
-		return User{}, ErrInvalidArgument
+// Register creates the user and opens their wallet account atomically.
+func (s *Service) Register(ctx context.Context, phone, name, password string) (domain.User, error) {
+	name, err := domain.ValidateRegistration(phone, name, password)
+	if err != nil {
+		return domain.User{}, err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.bcryptCost)
 	if err != nil {
-		return User{}, err
+		return domain.User{}, err
 	}
 	id, err := uuid.NewV7()
 	if err != nil {
-		return User{}, err
+		return domain.User{}, err
 	}
-	u := User{
-		ID: id.String(), Phone: phone, Name: strings.TrimSpace(name), PasswordHash: string(hash),
-		Status: StatusActive, CreatedAt: time.Now().UTC().Truncate(time.Millisecond),
+	u := domain.User{
+		ID: id.String(), Phone: phone, Name: name, PasswordHash: string(hash),
+		Status: domain.StatusActive, CreatedAt: time.Now().UTC().Truncate(time.Millisecond),
 	}
-	err = s.store.CreateWith(ctx, u, func(ctx context.Context) error {
+	err = s.repo.CreateWith(ctx, u, func(ctx context.Context) error {
 		return s.wallet.OpenUserAccount(ctx, u.ID)
 	})
 	if err != nil {
-		return User{}, err
+		return domain.User{}, err
 	}
 	return u, nil
 }
 
+// Login checks the password and returns an access token. The account locks
+// after domain.MaxFailedLogins consecutive failures.
 func (s *Service) Login(ctx context.Context, phone, password string) (token string, expiresAt time.Time, err error) {
-	defer func() { s.metrics.observeLogin(err) }()
+	defer func() { s.metrics.Login(loginResult(err)) }()
 
-	u, err := s.store.ByPhone(ctx, phone)
-	if errors.Is(err, ErrNotFound) {
+	u, err := s.repo.ByPhone(ctx, phone)
+	if errors.Is(err, domain.ErrNotFound) {
 		// Spend the same bcrypt time as a real check so response latency
 		// does not reveal which phone numbers are registered.
 		_ = bcrypt.CompareHashAndPassword(s.dummyHash, []byte(password))
-		return "", time.Time{}, ErrInvalidCredentials
+		return "", time.Time{}, domain.ErrInvalidCredentials
 	}
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	if u.Status == StatusLocked {
-		return "", time.Time{}, ErrAccountLocked
+	if u.Status == domain.StatusLocked {
+		return "", time.Time{}, domain.ErrAccountLocked
 	}
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) != nil {
-		status, ferr := s.store.RecordLoginFailure(ctx, u.ID, MaxFailedLogins)
+		status, ferr := s.repo.RecordLoginFailure(ctx, u.ID, domain.MaxFailedLogins)
 		if ferr != nil {
 			return "", time.Time{}, ferr
 		}
-		if status == StatusLocked {
-			s.metrics.accountLocked.Inc()
-			return "", time.Time{}, ErrAccountLocked
+		if status == domain.StatusLocked {
+			s.metrics.AccountLocked()
+			return "", time.Time{}, domain.ErrAccountLocked
 		}
-		return "", time.Time{}, ErrInvalidCredentials
+		return "", time.Time{}, domain.ErrInvalidCredentials
 	}
 	if u.FailedLogins > 0 {
-		if err := s.store.ResetLoginFailures(ctx, u.ID); err != nil {
+		if err := s.repo.ResetLoginFailures(ctx, u.ID); err != nil {
 			return "", time.Time{}, err
 		}
 	}
 	return s.tokens.Issue(u.ID)
 }
 
-func (s *Service) Get(ctx context.Context, id string) (User, error) {
-	return s.store.ByID(ctx, id)
+// Get returns the user with id.
+func (s *Service) Get(ctx context.Context, id string) (domain.User, error) {
+	return s.repo.ByID(ctx, id)
+}
+
+func loginResult(err error) string {
+	switch {
+	case err == nil:
+		return LoginSuccess
+	case errors.Is(err, domain.ErrInvalidCredentials):
+		return LoginInvalidCredentials
+	case errors.Is(err, domain.ErrAccountLocked):
+		return LoginLocked
+	default:
+		return LoginError
+	}
 }
 ```
 
-- [ ] **Step 4: Implement `internal/user/metrics.go`**
+- [ ] **Step 9: Run use-case tests**
+
+Run: `go mod tidy && go test ./internal/user/...`
+Expected: PASS.
+
+- [ ] **Step 10: Implement `internal/user/adapter/mysql/repository.go`**
 
 ```go
-package user
+// Package mysql implements the user repository on MySQL.
+package mysql
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 
+	"paylens/internal/platform/mysqlx"
+	"paylens/internal/user/domain"
+	"paylens/internal/user/usecase"
+)
+
+var _ usecase.Repository = (*Repository)(nil)
+
+// Repository implements usecase.Repository.
+type Repository struct {
+	db *sql.DB
+}
+
+// NewRepository returns a Repository on db (database paylens_user).
+func NewRepository(db *sql.DB) *Repository { return &Repository{db: db} }
+
+const userColumns = `id, phone, name, password_hash, status, failed_logins, created_at`
+
+// CreateWith keeps the user row uncommitted while afterInsert (opening the
+// wallet over gRPC) runs, so a wallet failure leaves no orphan user.
+func (r *Repository) CreateWith(ctx context.Context, u domain.User, afterInsert func(context.Context) error) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO users (id, phone, name, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Phone, u.Name, u.PasswordHash, u.Status, u.CreatedAt)
+	if mysqlx.IsDuplicateKey(err) {
+		return domain.ErrPhoneTaken
+	}
+	if err != nil {
+		return err
+	}
+	if err := afterInsert(ctx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ByPhone returns the user registered with phone.
+func (r *Repository) ByPhone(ctx context.Context, phone string) (domain.User, error) {
+	return scanUser(r.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE phone = ?`, phone))
+}
+
+// ByID returns the user with id.
+func (r *Repository) ByID(ctx context.Context, id string) (domain.User, error) {
+	return scanUser(r.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id))
+}
+
+func scanUser(row *sql.Row) (domain.User, error) {
+	var u domain.User
+	err := row.Scan(&u.ID, &u.Phone, &u.Name, &u.PasswordHash, &u.Status, &u.FailedLogins, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.User{}, domain.ErrNotFound
+	}
+	return u, err
+}
+
+// RecordLoginFailure increments the counter and locks at max.
+func (r *Repository) RecordLoginFailure(ctx context.Context, id string, max int) (string, error) {
+	// MySQL applies SET assignments left to right, so the IF sees the
+	// already-incremented counter.
+	if _, err := r.db.ExecContext(ctx,
+		`UPDATE users SET failed_logins = failed_logins + 1,
+		                  status = IF(failed_logins >= ?, ?, status)
+		  WHERE id = ?`, max, domain.StatusLocked, id); err != nil {
+		return "", err
+	}
+	var status string
+	err := r.db.QueryRowContext(ctx, `SELECT status FROM users WHERE id = ?`, id).Scan(&status)
+	return status, err
+}
+
+// ResetLoginFailures sets the failure counter back to 0.
+func (r *Repository) ResetLoginFailures(ctx context.Context, id string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE users SET failed_logins = 0 WHERE id = ?`, id)
+	return err
+}
+```
+
+- [ ] **Step 11: Implement `internal/user/adapter/walletclient/client.go`**
+
+```go
+// Package walletclient calls wallet-svc for user-svc.
+package walletclient
+
+import (
+	"context"
+
+	walletv1 "paylens/gen/paylens/wallet/v1"
+)
+
+// Client implements usecase.WalletClient.
+type Client struct {
+	c walletv1.WalletServiceClient
+}
+
+// New returns a Client over c.
+func New(c walletv1.WalletServiceClient) *Client { return &Client{c: c} }
+
+// OpenUserAccount opens the user's wallet account; it is idempotent.
+func (w *Client) OpenUserAccount(ctx context.Context, userID string) error {
+	_, err := w.c.OpenAccount(ctx, &walletv1.OpenAccountRequest{
+		OwnerType: walletv1.OwnerType_OWNER_TYPE_USER,
+		OwnerId:   userID,
+	})
+	return err
+}
+```
+
+- [ ] **Step 12: Implement `internal/user/adapter/prom/metrics.go`**
+
+```go
+// Package prom exposes user business metrics to Prometheus.
+package prom
+
+import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// Metrics implements usecase.Metrics.
 type Metrics struct {
 	logins        *prometheus.CounterVec
 	accountLocked prometheus.Counter
 }
 
-func NewMetrics(reg prometheus.Registerer) *Metrics {
+// New registers the user metrics on reg.
+func New(reg prometheus.Registerer) *Metrics {
 	f := promauto.With(reg)
 	return &Metrics{
 		logins: f.NewCounterVec(prometheus.CounterOpts{
@@ -3884,137 +4147,59 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	}
 }
 
-func (m *Metrics) observeLogin(err error) {
-	result := "error"
-	switch {
-	case err == nil:
-		result = "success"
-	case errors.Is(err, ErrInvalidCredentials):
-		result = "invalid_credentials"
-	case errors.Is(err, ErrAccountLocked):
-		result = "locked"
-	}
-	m.logins.WithLabelValues(result).Inc()
-}
+// Login counts a login attempt.
+func (m *Metrics) Login(result string) { m.logins.WithLabelValues(result).Inc() }
+
+// AccountLocked counts an account that just got locked.
+func (m *Metrics) AccountLocked() { m.accountLocked.Inc() }
 ```
 
-- [ ] **Step 5: Run unit tests**
-
-Run: `go mod tidy && go test ./internal/user/`
-Expected: PASS.
-
-- [ ] **Step 6: Implement `internal/user/store.go`**
+- [ ] **Step 13: Write the failing adapter test** `internal/user/adapter/grpc/server_test.go`
 
 ```go
-package user
+package grpc
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+	"log/slog"
+	"testing"
 
-	"paylens/internal/platform/mysqlx"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"paylens/internal/platform/apierr"
+	"paylens/internal/user/domain"
 )
 
-type SQLStore struct {
-	db *sql.DB
-}
-
-func NewSQLStore(db *sql.DB) *SQLStore { return &SQLStore{db: db} }
-
-const userColumns = `id, phone, name, password_hash, status, failed_logins, created_at`
-
-// CreateWith keeps the user row uncommitted while afterInsert (opening the
-// wallet over gRPC) runs, so a wallet failure leaves no orphan user.
-func (s *SQLStore) CreateWith(ctx context.Context, u User, afterInsert func(context.Context) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+func TestToStatus(t *testing.T) {
+	s := NewServer(nil, slog.New(slog.DiscardHandler))
+	tests := []struct {
+		err    error
+		code   codes.Code
+		reason string
+	}{
+		{domain.ErrInvalidArgument, codes.InvalidArgument, apierr.InvalidArgument},
+		{domain.ErrPhoneTaken, codes.AlreadyExists, apierr.PhoneTaken},
+		{domain.ErrInvalidCredentials, codes.Unauthenticated, apierr.InvalidCredentials},
+		{domain.ErrAccountLocked, codes.PermissionDenied, apierr.AccountLocked},
+		{domain.ErrNotFound, codes.NotFound, apierr.UserNotFound},
+		{errors.New("sql: boom"), codes.Internal, ""},
 	}
-	defer tx.Rollback() //nolint:errcheck
-
-	_, err = tx.ExecContext(ctx,
-		`INSERT INTO users (id, phone, name, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		u.ID, u.Phone, u.Name, u.PasswordHash, u.Status, u.CreatedAt)
-	if mysqlx.IsDuplicateKey(err) {
-		return ErrPhoneTaken
+	for _, tt := range tests {
+		err := s.toStatus(context.Background(), tt.err)
+		if status.Code(err) != tt.code || apierr.ReasonOf(err) != tt.reason {
+			t.Errorf("toStatus(%v) = %v / %q", tt.err, status.Code(err), apierr.ReasonOf(err))
+		}
 	}
-	if err != nil {
-		return err
-	}
-	if err := afterInsert(ctx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *SQLStore) ByPhone(ctx context.Context, phone string) (User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE phone = ?`, phone))
-}
-
-func (s *SQLStore) ByID(ctx context.Context, id string) (User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id))
-}
-
-func scanUser(row *sql.Row) (User, error) {
-	var u User
-	err := row.Scan(&u.ID, &u.Phone, &u.Name, &u.PasswordHash, &u.Status, &u.FailedLogins, &u.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, ErrNotFound
-	}
-	return u, err
-}
-
-func (s *SQLStore) RecordLoginFailure(ctx context.Context, id string, max int) (string, error) {
-	// MySQL applies SET assignments left to right, so the IF sees the
-	// already-incremented counter.
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE users SET failed_logins = failed_logins + 1,
-		                  status = IF(failed_logins >= ?, ?, status)
-		  WHERE id = ?`, max, StatusLocked, id); err != nil {
-		return "", err
-	}
-	var status string
-	err := s.db.QueryRowContext(ctx, `SELECT status FROM users WHERE id = ?`, id).Scan(&status)
-	return status, err
-}
-
-func (s *SQLStore) ResetLoginFailures(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE users SET failed_logins = 0 WHERE id = ?`, id)
-	return err
 }
 ```
 
-- [ ] **Step 7: Implement `internal/user/walletclient.go`**
+- [ ] **Step 14: Implement `internal/user/adapter/grpc/server.go`**
 
 ```go
-package user
-
-import (
-	"context"
-
-	walletv1 "paylens/gen/paylens/wallet/v1"
-)
-
-type WalletClient struct {
-	c walletv1.WalletServiceClient
-}
-
-func NewWalletClient(c walletv1.WalletServiceClient) *WalletClient { return &WalletClient{c: c} }
-
-func (w *WalletClient) OpenUserAccount(ctx context.Context, userID string) error {
-	_, err := w.c.OpenAccount(ctx, &walletv1.OpenAccountRequest{
-		OwnerType: walletv1.OwnerType_OWNER_TYPE_USER,
-		OwnerId:   userID,
-	})
-	return err
-}
-```
-
-- [ ] **Step 8: Implement `internal/user/grpc.go`**
-
-```go
-package user
+// Package grpc exposes the user use cases as userv1.UserService.
+package grpc
 
 import (
 	"context"
@@ -4026,65 +4211,69 @@ import (
 
 	userv1 "paylens/gen/paylens/user/v1"
 	"paylens/internal/platform/apierr"
+	"paylens/internal/user/domain"
+	"paylens/internal/user/usecase"
 )
 
-type GRPCServer struct {
+// Server implements userv1.UserServiceServer.
+type Server struct {
 	userv1.UnimplementedUserServiceServer
-	svc *Service
+	svc *usecase.Service
 	log *slog.Logger
 }
 
-func NewGRPCServer(svc *Service, log *slog.Logger) *GRPCServer {
-	return &GRPCServer{svc: svc, log: log}
+// NewServer returns a Server backed by svc.
+func NewServer(svc *usecase.Service, log *slog.Logger) *Server {
+	return &Server{svc: svc, log: log}
 }
 
-func (g *GRPCServer) Register(ctx context.Context, req *userv1.RegisterRequest) (*userv1.RegisterResponse, error) {
-	u, err := g.svc.Register(ctx, req.GetPhone(), req.GetName(), req.GetPassword())
+func (s *Server) Register(ctx context.Context, req *userv1.RegisterRequest) (*userv1.RegisterResponse, error) {
+	u, err := s.svc.Register(ctx, req.GetPhone(), req.GetName(), req.GetPassword())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &userv1.RegisterResponse{User: toProto(u)}, nil
 }
 
-func (g *GRPCServer) Login(ctx context.Context, req *userv1.LoginRequest) (*userv1.LoginResponse, error) {
-	tok, exp, err := g.svc.Login(ctx, req.GetPhone(), req.GetPassword())
+func (s *Server) Login(ctx context.Context, req *userv1.LoginRequest) (*userv1.LoginResponse, error) {
+	tok, exp, err := s.svc.Login(ctx, req.GetPhone(), req.GetPassword())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &userv1.LoginResponse{AccessToken: tok, ExpiresAt: timestamppb.New(exp)}, nil
 }
 
-func (g *GRPCServer) GetUser(ctx context.Context, req *userv1.GetUserRequest) (*userv1.GetUserResponse, error) {
-	u, err := g.svc.Get(ctx, req.GetId())
+func (s *Server) GetUser(ctx context.Context, req *userv1.GetUserRequest) (*userv1.GetUserResponse, error) {
+	u, err := s.svc.Get(ctx, req.GetId())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &userv1.GetUserResponse{User: toProto(u)}, nil
 }
 
-func toProto(u User) *userv1.User {
+func toProto(u domain.User) *userv1.User {
 	return &userv1.User{Id: u.ID, Phone: u.Phone, Name: u.Name, Status: u.Status, CreatedAt: timestamppb.New(u.CreatedAt)}
 }
 
-func (g *GRPCServer) toStatus(ctx context.Context, err error) error {
+func (s *Server) toStatus(ctx context.Context, err error) error {
 	switch {
-	case errors.Is(err, ErrInvalidArgument):
+	case errors.Is(err, domain.ErrInvalidArgument):
 		return apierr.New(codes.InvalidArgument, apierr.InvalidArgument, err.Error())
-	case errors.Is(err, ErrPhoneTaken):
+	case errors.Is(err, domain.ErrPhoneTaken):
 		return apierr.New(codes.AlreadyExists, apierr.PhoneTaken, err.Error())
-	case errors.Is(err, ErrInvalidCredentials):
+	case errors.Is(err, domain.ErrInvalidCredentials):
 		return apierr.New(codes.Unauthenticated, apierr.InvalidCredentials, err.Error())
-	case errors.Is(err, ErrAccountLocked):
+	case errors.Is(err, domain.ErrAccountLocked):
 		return apierr.New(codes.PermissionDenied, apierr.AccountLocked, err.Error())
-	case errors.Is(err, ErrNotFound):
+	case errors.Is(err, domain.ErrNotFound):
 		return apierr.New(codes.NotFound, apierr.UserNotFound, err.Error())
 	default:
-		return apierr.Unexpected(ctx, g.log, err)
+		return apierr.Unexpected(ctx, s.log, err)
 	}
 }
 ```
 
-- [ ] **Step 9: Implement `cmd/user-svc/main.go`**
+- [ ] **Step 15: Implement `cmd/user-svc/main.go`** (composition root)
 
 ```go
 package main
@@ -4104,7 +4293,11 @@ import (
 	"paylens/internal/platform/mysqlx"
 	"paylens/internal/platform/obs"
 	"paylens/internal/platform/runner"
-	"paylens/internal/user"
+	usergrpc "paylens/internal/user/adapter/grpc"
+	usermysql "paylens/internal/user/adapter/mysql"
+	"paylens/internal/user/adapter/prom"
+	"paylens/internal/user/adapter/walletclient"
+	"paylens/internal/user/usecase"
 )
 
 type settings struct {
@@ -4155,52 +4348,78 @@ func run() error {
 	}
 	defer walletConn.Close()
 
-	svc, err := user.NewService(user.NewSQLStore(db), user.NewWalletClient(walletv1.NewWalletServiceClient(walletConn)),
-		issuer, user.NewMetrics(tel.Registry), cfg.BcryptCost)
+	svc, err := usecase.NewService(usermysql.NewRepository(db), walletclient.New(walletv1.NewWalletServiceClient(walletConn)),
+		issuer, prom.New(tel.Registry), cfg.BcryptCost)
 	if err != nil {
 		return err
 	}
 	gs := grpcx.NewServer(tel)
-	userv1.RegisterUserServiceServer(gs, user.NewGRPCServer(svc, tel.Logger))
+	userv1.RegisterUserServiceServer(gs, usergrpc.NewServer(svc, tel.Logger))
 	admin := &http.Server{Addr: cfg.HTTPAddr, Handler: obs.AdminHandler(tel, db.PingContext), ReadHeaderTimeout: 5 * time.Second}
 
 	return runner.Run(ctx, tel.Logger, runner.GRPC("grpc", cfg.GRPCAddr, gs), runner.HTTP("admin", admin))
 }
 ```
 
-- [ ] **Step 10: Verify build and tests**
+- [ ] **Step 16: Verify build and tests**
 
-Run: `go mod tidy && go vet ./... && go test ./internal/user/`
+Run: `go mod tidy && go vet ./... && go test ./internal/user/...`
 Expected: PASS, vet clean.
 
-- [ ] **Step 11: Checkpoint** — `git status` shows only this task's files. Do not commit yet: the phase is committed once at its gate.
+- [ ] **Step 17: Checkpoint** — `git status` shows only this task's files. Do not commit yet: the phase is committed once at its gate.
 
 ---
 
 ### Task 12: payment-svc — orders and the pay flow
 
 **Files:**
-- Create: `internal/payment/order.go`, `internal/payment/service.go`, `internal/payment/store.go`, `internal/payment/walletclient.go`, `internal/payment/metrics.go`, `internal/payment/grpc.go`, `cmd/payment-svc/main.go`
-- Test: `internal/payment/order_test.go`, `internal/payment/service_test.go`
+- Create:
+  - `internal/payment/domain/order.go`
+  - `internal/payment/usecase/ports.go`, `internal/payment/usecase/service.go`
+  - `internal/payment/adapter/mysql/repository.go`
+  - `internal/payment/adapter/walletclient/client.go`
+  - `internal/payment/adapter/prom/metrics.go`
+  - `internal/payment/adapter/grpc/server.go`
+  - `cmd/payment-svc/main.go`
+- Test: `internal/payment/domain/order_test.go`, `internal/payment/usecase/service_test.go`, `internal/payment/adapter/grpc/server_test.go`
+
+**Layering:**
+- `domain` holds the order state machine and the rules for a new order.
+- `usecase` declares the ports `Repository`, `WalletClient` and `Metrics`, plus `ErrDuplicateOrder`, which a `Repository` returns when `(app_id, app_trans_id)` already exists.
+- The wallet client adapter translates wallet error reasons into payment domain errors.
 
 **Interfaces:**
-- Consumes: `walletv1.WalletServiceClient`, `apierr`, `mysqlx`, `grpcx`, `runner`, `config`, `obs`
+- Consumes: `walletv1.WalletServiceClient`, `apierr`, `mysqlx`, `grpcx`, `runner`, `config`, `obs`.
 - Produces:
-  - `Status` (`StatusPending/StatusSucceeded/StatusFailed`) with `CanTransitionTo(next Status) bool`; `App{ID, Name, Key1, Key2 string}`; `Order{Token, AppID, AppTransID, AppUser string; Amount int64; Description, CallbackURL string; Status Status; FailReason, PaidByUserID string; CreatedAt, UpdatedAt time.Time}`; `FailReasonInsufficientFunds = "INSUFFICIENT_FUNDS"`
-  - errors `ErrInvalidArgument, ErrAppNotFound, ErrOrderNotFound, ErrOrderFinalized, ErrInsufficientFunds, ErrDuplicate`
-  - `Store`, `WalletPayer` interfaces (below); `NewSQLStore(db) *SQLStore`; `NewWalletClient(c) *WalletClient`
-  - `NewService(store Store, wallet WalletPayer, m *Metrics) *Service`; `GetApp(ctx, appID) (App, error)`, `CreateOrder(ctx, CreateOrderInput) (Order, bool, error)`, `PayOrder(ctx, token, userID string) (Order, error)`, `QueryOrder(ctx, appID, appTransID string) (Order, error)`
-  - `NewGRPCServer(svc, log) *GRPCServer` (paymentv1.PaymentServiceServer)
-  - metrics `paylens_orders_created_total{app_id}`, `paylens_payments_total{app_id,result}` (succeeded|insufficient_funds|error)
-  - binary env: `MYSQL_DSN`, `WALLET_ADDR`, `GRPC_ADDR`
+  - `domain`:
+    - `Status` (`StatusPending`, `StatusSucceeded`, `StatusFailed`) with `CanTransitionTo(next Status) bool`
+    - `App{ID, Name, Key1, Key2 string}`
+    - `Order{Token, AppID, AppTransID, AppUser string; Amount int64; Description, CallbackURL string; Status Status; FailReason, PaidByUserID string; CreatedAt, UpdatedAt time.Time}`
+    - `FailReasonInsufficientFunds = "INSUFFICIENT_FUNDS"`
+    - errors `ErrInvalidArgument`, `ErrAppNotFound`, `ErrOrderNotFound`, `ErrOrderFinalized`, `ErrInsufficientFunds`
+    - `ValidateNewOrder(appTransID, appUser string, amount int64) error`
+  - `usecase`:
+    - ports `Repository`, `WalletClient`, `Metrics` (exact signatures in Step 5)
+    - `ErrDuplicateOrder`
+    - payment result labels `PaymentSucceeded="succeeded"`, `PaymentInsufficientFunds="insufficient_funds"`, `PaymentError="error"`
+    - `CreateOrderInput`
+    - `NewService(repo Repository, wallet WalletClient, m Metrics) *Service`
+    - `Service` methods: `GetApp(ctx, appID) (domain.App, error)`, `CreateOrder(ctx, CreateOrderInput) (domain.Order, bool, error)`, `PayOrder(ctx, token, userID string) (domain.Order, error)`, `QueryOrder(ctx, appID, appTransID string) (domain.Order, error)`
+  - `adapter/mysql.NewRepository(db) *Repository`
+  - `adapter/walletclient.New(c) *Client`
+  - `adapter/prom.New(reg) *Metrics`, with metrics `paylens_orders_created_total{app_id}` and `paylens_payments_total{app_id,result}`
+  - `adapter/grpc.NewServer(svc, log) *Server`, which implements `paymentv1.PaymentServiceServer`; import it as `paymentgrpc`
+  - Binary env: `MYSQL_DSN`, `WALLET_ADDR`, `GRPC_ADDR`
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 1: Write the failing domain test** `internal/payment/domain/order_test.go`
 
-`internal/payment/order_test.go`:
 ```go
-package payment
+package domain
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestStatusTransitions(t *testing.T) {
 	tests := []struct {
@@ -4219,199 +4438,45 @@ func TestStatusTransitions(t *testing.T) {
 		}
 	}
 }
-```
 
-`internal/payment/service_test.go`:
-```go
-package payment
-
-import (
-	"context"
-	"errors"
-	"sync"
-	"testing"
-	"time"
-
-	"github.com/prometheus/client_golang/prometheus"
-)
-
-type fakeStore struct {
-	mu     sync.Mutex
-	apps   map[string]App
-	orders map[string]Order // by token
-}
-
-func newFakeStore() *fakeStore {
-	return &fakeStore{apps: map[string]App{"1001": {ID: "1001", Key1: "k1", Key2: "k2"}}, orders: map[string]Order{}}
-}
-
-func (f *fakeStore) GetApp(_ context.Context, appID string) (App, error) {
-	a, ok := f.apps[appID]
-	if !ok {
-		return App{}, ErrAppNotFound
-	}
-	return a, nil
-}
-
-func (f *fakeStore) InsertOrder(_ context.Context, o Order) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, e := range f.orders {
-		if e.AppID == o.AppID && e.AppTransID == o.AppTransID {
-			return ErrDuplicate
-		}
-	}
-	f.orders[o.Token] = o
-	return nil
-}
-
-func (f *fakeStore) OrderByAppTrans(_ context.Context, appID, appTransID string) (Order, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, o := range f.orders {
-		if o.AppID == appID && o.AppTransID == appTransID {
-			return o, nil
-		}
-	}
-	return Order{}, ErrOrderNotFound
-}
-
-func (f *fakeStore) OrderByToken(_ context.Context, token string) (Order, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	o, ok := f.orders[token]
-	if !ok {
-		return Order{}, ErrOrderNotFound
-	}
-	return o, nil
-}
-
-func (f *fakeStore) FinalizeOrder(_ context.Context, token string, st Status, reason, userID string, at time.Time) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	o := f.orders[token]
-	if o.Status != StatusPending {
-		return false, nil
-	}
-	o.Status, o.FailReason, o.PaidByUserID, o.UpdatedAt = st, reason, userID, at
-	f.orders[token] = o
-	return true, nil
-}
-
-type fakeWallet struct {
-	err   error
-	calls []string // refs
-}
-
-func (w *fakeWallet) Pay(_ context.Context, _, _ string, _ int64, ref string) error {
-	w.calls = append(w.calls, ref)
-	return w.err
-}
-
-func newTestService(w *fakeWallet) (*Service, *fakeStore) {
-	store := newFakeStore()
-	return NewService(store, w, NewMetrics(prometheus.NewRegistry())), store
-}
-
-var validInput = CreateOrderInput{AppID: "1001", AppTransID: "261211_order-1", AppUser: "u1", Amount: 30_000, Description: "coffee"}
-
-func TestCreateOrderIsIdempotent(t *testing.T) {
-	svc, _ := newTestService(&fakeWallet{})
-	ctx := context.Background()
-	first, dup, err := svc.CreateOrder(ctx, validInput)
-	if err != nil || dup || first.Status != StatusPending || len(first.Token) != 32 {
-		t.Fatalf("first = %+v, dup %v, err %v", first, dup, err)
-	}
-	again, dup, err := svc.CreateOrder(ctx, validInput)
-	if err != nil || !dup || again.Token != first.Token {
-		t.Fatalf("again = %+v, dup %v, err %v", again, dup, err)
-	}
-}
-
-func TestCreateOrderValidation(t *testing.T) {
-	svc, _ := newTestService(&fakeWallet{})
-	ctx := context.Background()
-	bad := []struct {
-		mutate func(*CreateOrderInput)
-		want   error
+func TestValidateNewOrder(t *testing.T) {
+	tests := []struct {
+		appTransID, appUser string
+		amount              int64
+		wantErr             error
 	}{
-		{func(in *CreateOrderInput) { in.AppTransID = "order-1" }, ErrInvalidArgument},
-		{func(in *CreateOrderInput) { in.Amount = 0 }, ErrInvalidArgument},
-		{func(in *CreateOrderInput) { in.AppUser = "" }, ErrInvalidArgument},
-		{func(in *CreateOrderInput) { in.AppID = "9999" }, ErrAppNotFound},
+		{"261211_order-1", "u1", 30_000, nil},
+		{"order-1", "u1", 30_000, ErrInvalidArgument},
+		{"261211_", "u1", 30_000, ErrInvalidArgument},
+		{"261211_order-1", "", 30_000, ErrInvalidArgument},
+		{"261211_order-1", "u1", 0, ErrInvalidArgument},
 	}
-	for _, b := range bad {
-		in := validInput
-		b.mutate(&in)
-		if _, _, err := svc.CreateOrder(ctx, in); !errors.Is(err, b.want) {
-			t.Errorf("CreateOrder(%+v) err = %v, want %v", in, err, b.want)
+	for _, tt := range tests {
+		if err := ValidateNewOrder(tt.appTransID, tt.appUser, tt.amount); !errors.Is(err, tt.wantErr) {
+			t.Errorf("ValidateNewOrder(%q, %q, %d) = %v", tt.appTransID, tt.appUser, tt.amount, err)
 		}
-	}
-}
-
-func TestPayOrderSucceeds(t *testing.T) {
-	w := &fakeWallet{}
-	svc, _ := newTestService(w)
-	ctx := context.Background()
-	o, _, _ := svc.CreateOrder(ctx, validInput)
-
-	paid, err := svc.PayOrder(ctx, o.Token, "user-1")
-	if err != nil || paid.Status != StatusSucceeded || paid.PaidByUserID != "user-1" {
-		t.Fatalf("paid = %+v, err %v", paid, err)
-	}
-	if len(w.calls) != 1 || w.calls[0] != o.Token {
-		t.Fatalf("wallet must be charged once with ref = order token, calls %v", w.calls)
-	}
-	if _, err := svc.PayOrder(ctx, o.Token, "user-1"); !errors.Is(err, ErrOrderFinalized) {
-		t.Fatalf("second pay err = %v", err)
-	}
-}
-
-func TestPayOrderInsufficientFundsFailsOrder(t *testing.T) {
-	svc, store := newTestService(&fakeWallet{err: ErrInsufficientFunds})
-	ctx := context.Background()
-	o, _, _ := svc.CreateOrder(ctx, validInput)
-
-	got, err := svc.PayOrder(ctx, o.Token, "user-1")
-	if !errors.Is(err, ErrInsufficientFunds) || got.Status != StatusFailed {
-		t.Fatalf("got %+v, err %v", got, err)
-	}
-	stored, _ := store.OrderByToken(ctx, o.Token)
-	if stored.Status != StatusFailed || stored.FailReason != FailReasonInsufficientFunds {
-		t.Fatalf("stored = %+v", stored)
-	}
-}
-
-func TestPayOrderWalletOutageKeepsPending(t *testing.T) {
-	svc, store := newTestService(&fakeWallet{err: errors.New("wallet unavailable")})
-	ctx := context.Background()
-	o, _, _ := svc.CreateOrder(ctx, validInput)
-
-	if _, err := svc.PayOrder(ctx, o.Token, "user-1"); err == nil {
-		t.Fatal("expected error")
-	}
-	if stored, _ := store.OrderByToken(ctx, o.Token); stored.Status != StatusPending {
-		t.Fatalf("status = %s, want PENDING so the pay can be retried", stored.Status)
 	}
 }
 ```
 
-- [ ] **Step 2: Run to verify they fail**
+- [ ] **Step 2: Run to verify it fails**
 
-Run: `go test ./internal/payment/`
+Run: `go test ./internal/payment/domain/`
 Expected: FAIL — `undefined: Status`.
 
-- [ ] **Step 3: Implement `internal/payment/order.go`**
+- [ ] **Step 3: Implement `internal/payment/domain/order.go`**
 
 ```go
-// Package payment owns merchant apps and the lifecycle of payment orders.
-package payment
+// Package domain holds merchant apps and the payment order state machine.
+package domain
 
 import (
 	"errors"
+	"regexp"
 	"time"
 )
 
+// Status is an order's lifecycle state.
 type Status string
 
 const (
@@ -4420,14 +4485,15 @@ const (
 	StatusFailed    Status = "FAILED"
 )
 
-// CanTransitionTo encodes the state machine: only PENDING orders move, and
-// only to a final state.
+// CanTransitionTo reports whether an order may move to next: only PENDING
+// orders move, and only to a final state.
 func (s Status) CanTransitionTo(next Status) bool {
 	return s == StatusPending && (next == StatusSucceeded || next == StatusFailed)
 }
 
 const FailReasonInsufficientFunds = "INSUFFICIENT_FUNDS"
 
+// App is a merchant integration with its signing keys.
 type App struct {
 	ID   string
 	Name string
@@ -4435,6 +4501,7 @@ type App struct {
 	Key2 string
 }
 
+// Order is a merchant's request to be paid.
 type Order struct {
 	Token        string
 	AppID        string
@@ -4456,27 +4523,542 @@ var (
 	ErrOrderNotFound     = errors.New("order not found")
 	ErrOrderFinalized    = errors.New("order already finalized")
 	ErrInsufficientFunds = errors.New("insufficient funds")
-	ErrDuplicate         = errors.New("duplicate app_trans_id")
 )
+
+// app_trans_id = yymmdd_<merchant reference>
+var appTransIDPattern = regexp.MustCompile(`^\d{6}_[A-Za-z0-9-]{1,32}$`)
+
+// ValidateNewOrder checks the merchant's input for a new order.
+func ValidateNewOrder(appTransID, appUser string, amount int64) error {
+	if amount <= 0 || appUser == "" || !appTransIDPattern.MatchString(appTransID) {
+		return ErrInvalidArgument
+	}
+	return nil
+}
 ```
 
-- [ ] **Step 4: Implement `internal/payment/metrics.go`**
+- [ ] **Step 4: Run domain tests**
+
+Run: `go test ./internal/payment/domain/`
+Expected: PASS.
+
+- [ ] **Step 5: Write the ports** `internal/payment/usecase/ports.go`
 
 ```go
-package payment
+package usecase
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"paylens/internal/payment/domain"
+)
+
+// ErrDuplicateOrder is returned by Repository.InsertOrder when
+// (app_id, app_trans_id) already exists.
+var ErrDuplicateOrder = errors.New("duplicate app_trans_id")
+
+// Repository persists apps and orders. Missing rows are reported as
+// domain.ErrAppNotFound / domain.ErrOrderNotFound.
+type Repository interface {
+	GetApp(ctx context.Context, appID string) (domain.App, error)
+	InsertOrder(ctx context.Context, o domain.Order) error
+	OrderByAppTrans(ctx context.Context, appID, appTransID string) (domain.Order, error)
+	OrderByToken(ctx context.Context, token string) (domain.Order, error)
+	// FinalizeOrder moves a PENDING order to status; false means it was no
+	// longer PENDING.
+	FinalizeOrder(ctx context.Context, token string, status domain.Status, failReason, userID string, at time.Time) (bool, error)
+}
+
+// WalletClient charges the user's wallet.
+type WalletClient interface {
+	// Pay returns domain.ErrInsufficientFunds or domain.ErrOrderFinalized
+	// for business outcomes; anything else is an infrastructure error.
+	Pay(ctx context.Context, userID, appID string, amount int64, ref string) error
+}
+
+// Metrics records order and payment outcomes.
+type Metrics interface {
+	OrderCreated(appID string)
+	Payment(appID, result string)
+}
+```
+
+- [ ] **Step 6: Write the failing use-case test** `internal/payment/usecase/service_test.go`
+
+```go
+package usecase
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"paylens/internal/payment/domain"
+)
+
+type fakeRepo struct {
+	mu     sync.Mutex
+	apps   map[string]domain.App
+	orders map[string]domain.Order // by token
+}
+
+func newFakeRepo() *fakeRepo {
+	return &fakeRepo{apps: map[string]domain.App{"1001": {ID: "1001", Key1: "k1", Key2: "k2"}}, orders: map[string]domain.Order{}}
+}
+
+func (f *fakeRepo) GetApp(_ context.Context, appID string) (domain.App, error) {
+	a, ok := f.apps[appID]
+	if !ok {
+		return domain.App{}, domain.ErrAppNotFound
+	}
+	return a, nil
+}
+
+func (f *fakeRepo) InsertOrder(_ context.Context, o domain.Order) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.orders {
+		if e.AppID == o.AppID && e.AppTransID == o.AppTransID {
+			return ErrDuplicateOrder
+		}
+	}
+	f.orders[o.Token] = o
+	return nil
+}
+
+func (f *fakeRepo) OrderByAppTrans(_ context.Context, appID, appTransID string) (domain.Order, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, o := range f.orders {
+		if o.AppID == appID && o.AppTransID == appTransID {
+			return o, nil
+		}
+	}
+	return domain.Order{}, domain.ErrOrderNotFound
+}
+
+func (f *fakeRepo) OrderByToken(_ context.Context, token string) (domain.Order, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.orders[token]
+	if !ok {
+		return domain.Order{}, domain.ErrOrderNotFound
+	}
+	return o, nil
+}
+
+func (f *fakeRepo) FinalizeOrder(_ context.Context, token string, st domain.Status, reason, userID string, at time.Time) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o := f.orders[token]
+	if o.Status != domain.StatusPending {
+		return false, nil
+	}
+	o.Status, o.FailReason, o.PaidByUserID, o.UpdatedAt = st, reason, userID, at
+	f.orders[token] = o
+	return true, nil
+}
+
+type fakeWallet struct {
+	err   error
+	calls []string // refs
+}
+
+func (w *fakeWallet) Pay(_ context.Context, _, _ string, _ int64, ref string) error {
+	w.calls = append(w.calls, ref)
+	return w.err
+}
+
+type nopMetrics struct{}
+
+func (nopMetrics) OrderCreated(string)    {}
+func (nopMetrics) Payment(string, string) {}
+
+func newTestService(w *fakeWallet) (*Service, *fakeRepo) {
+	repo := newFakeRepo()
+	return NewService(repo, w, nopMetrics{}), repo
+}
+
+var validInput = CreateOrderInput{AppID: "1001", AppTransID: "261211_order-1", AppUser: "u1", Amount: 30_000, Description: "coffee"}
+
+func TestCreateOrderIsIdempotent(t *testing.T) {
+	svc, _ := newTestService(&fakeWallet{})
+	ctx := context.Background()
+	first, dup, err := svc.CreateOrder(ctx, validInput)
+	if err != nil || dup || first.Status != domain.StatusPending || len(first.Token) != 32 {
+		t.Fatalf("first = %+v, dup %v, err %v", first, dup, err)
+	}
+	again, dup, err := svc.CreateOrder(ctx, validInput)
+	if err != nil || !dup || again.Token != first.Token {
+		t.Fatalf("again = %+v, dup %v, err %v", again, dup, err)
+	}
+}
+
+func TestCreateOrderRejectsInvalidInputAndUnknownApp(t *testing.T) {
+	svc, _ := newTestService(&fakeWallet{})
+	ctx := context.Background()
+	bad := validInput
+	bad.Amount = 0
+	if _, _, err := svc.CreateOrder(ctx, bad); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("invalid input err = %v", err)
+	}
+	unknown := validInput
+	unknown.AppID = "9999"
+	if _, _, err := svc.CreateOrder(ctx, unknown); !errors.Is(err, domain.ErrAppNotFound) {
+		t.Fatalf("unknown app err = %v", err)
+	}
+}
+
+func TestPayOrderSucceeds(t *testing.T) {
+	w := &fakeWallet{}
+	svc, _ := newTestService(w)
+	ctx := context.Background()
+	o, _, _ := svc.CreateOrder(ctx, validInput)
+
+	paid, err := svc.PayOrder(ctx, o.Token, "user-1")
+	if err != nil || paid.Status != domain.StatusSucceeded || paid.PaidByUserID != "user-1" {
+		t.Fatalf("paid = %+v, err %v", paid, err)
+	}
+	if len(w.calls) != 1 || w.calls[0] != o.Token {
+		t.Fatalf("wallet must be charged once with ref = order token, calls %v", w.calls)
+	}
+	if _, err := svc.PayOrder(ctx, o.Token, "user-1"); !errors.Is(err, domain.ErrOrderFinalized) {
+		t.Fatalf("second pay err = %v", err)
+	}
+}
+
+func TestPayOrderInsufficientFundsFailsOrder(t *testing.T) {
+	svc, repo := newTestService(&fakeWallet{err: domain.ErrInsufficientFunds})
+	ctx := context.Background()
+	o, _, _ := svc.CreateOrder(ctx, validInput)
+
+	got, err := svc.PayOrder(ctx, o.Token, "user-1")
+	if !errors.Is(err, domain.ErrInsufficientFunds) || got.Status != domain.StatusFailed {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+	stored, _ := repo.OrderByToken(ctx, o.Token)
+	if stored.Status != domain.StatusFailed || stored.FailReason != domain.FailReasonInsufficientFunds {
+		t.Fatalf("stored = %+v", stored)
+	}
+}
+
+func TestPayOrderWalletOutageKeepsPending(t *testing.T) {
+	svc, repo := newTestService(&fakeWallet{err: errors.New("wallet unavailable")})
+	ctx := context.Background()
+	o, _, _ := svc.CreateOrder(ctx, validInput)
+
+	if _, err := svc.PayOrder(ctx, o.Token, "user-1"); err == nil {
+		t.Fatal("expected error")
+	}
+	if stored, _ := repo.OrderByToken(ctx, o.Token); stored.Status != domain.StatusPending {
+		t.Fatalf("status = %s, want PENDING so the pay can be retried", stored.Status)
+	}
+}
+```
+
+- [ ] **Step 7: Run to verify it fails**
+
+Run: `go test ./internal/payment/usecase/`
+Expected: FAIL — `undefined: NewService`.
+
+- [ ] **Step 8: Implement `internal/payment/usecase/service.go`**
+
+```go
+// Package usecase implements the payment order flow on top of the ports
+// declared in ports.go.
+package usecase
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"paylens/internal/payment/domain"
+)
+
+// Payment results, used as a bounded metric label.
+const (
+	PaymentSucceeded         = "succeeded"
+	PaymentInsufficientFunds = "insufficient_funds"
+	PaymentError             = "error"
+)
+
+// Service runs payment use cases.
+type Service struct {
+	repo    Repository
+	wallet  WalletClient
+	metrics Metrics
+	now     func() time.Time
+}
+
+// NewService returns a Service using repo for storage and wallet for charging.
+func NewService(repo Repository, wallet WalletClient, m Metrics) *Service {
+	return &Service{repo: repo, wallet: wallet, metrics: m, now: time.Now}
+}
+
+// CreateOrderInput is a merchant's create-order request.
+type CreateOrderInput struct {
+	AppID       string
+	AppTransID  string
+	AppUser     string
+	Amount      int64
+	Description string
+	CallbackURL string
+}
+
+// GetApp returns the merchant app with its keys.
+func (s *Service) GetApp(ctx context.Context, appID string) (domain.App, error) {
+	return s.repo.GetApp(ctx, appID)
+}
+
+// CreateOrder creates a PENDING order. Repeating (app_id, app_trans_id)
+// returns the stored order with duplicate = true.
+func (s *Service) CreateOrder(ctx context.Context, in CreateOrderInput) (order domain.Order, duplicate bool, err error) {
+	if err := domain.ValidateNewOrder(in.AppTransID, in.AppUser, in.Amount); err != nil {
+		return domain.Order{}, false, err
+	}
+	if _, err := s.repo.GetApp(ctx, in.AppID); err != nil {
+		return domain.Order{}, false, err
+	}
+	now := s.now().UTC().Truncate(time.Millisecond)
+	o := domain.Order{
+		Token: newToken(), AppID: in.AppID, AppTransID: in.AppTransID, AppUser: in.AppUser,
+		Amount: in.Amount, Description: in.Description, CallbackURL: in.CallbackURL,
+		Status: domain.StatusPending, CreatedAt: now, UpdatedAt: now,
+	}
+	err = s.repo.InsertOrder(ctx, o)
+	if errors.Is(err, ErrDuplicateOrder) {
+		existing, err := s.repo.OrderByAppTrans(ctx, in.AppID, in.AppTransID)
+		return existing, true, err
+	}
+	if err != nil {
+		return domain.Order{}, false, err
+	}
+	s.metrics.OrderCreated(in.AppID)
+	return o, false, nil
+}
+
+// PayOrder charges userID's wallet for the order and finalizes it.
+func (s *Service) PayOrder(ctx context.Context, token, userID string) (domain.Order, error) {
+	if token == "" || userID == "" {
+		return domain.Order{}, domain.ErrInvalidArgument
+	}
+	o, err := s.repo.OrderByToken(ctx, token)
+	if err != nil {
+		return domain.Order{}, err
+	}
+	if o.Status != domain.StatusPending {
+		return o, domain.ErrOrderFinalized
+	}
+
+	// The order token is the wallet ref, so a retried or concurrent pay can
+	// never charge twice.
+	payErr := s.wallet.Pay(ctx, userID, o.AppID, o.Amount, o.Token)
+	next, reason := domain.StatusSucceeded, ""
+	switch {
+	case payErr == nil:
+	case errors.Is(payErr, domain.ErrInsufficientFunds):
+		next, reason = domain.StatusFailed, domain.FailReasonInsufficientFunds
+	default:
+		// Includes ErrOrderFinalized (another user's pay won the ref) and
+		// outages; the order stays PENDING and the outcome is decided later.
+		s.metrics.Payment(o.AppID, PaymentError)
+		return o, payErr
+	}
+	if !o.Status.CanTransitionTo(next) {
+		return o, domain.ErrOrderFinalized
+	}
+
+	now := s.now().UTC().Truncate(time.Millisecond)
+	ok, err := s.repo.FinalizeOrder(ctx, token, next, reason, userID, now)
+	if err != nil {
+		return o, err
+	}
+	if !ok {
+		cur, err := s.repo.OrderByToken(ctx, token)
+		if err != nil {
+			return o, err
+		}
+		return cur, domain.ErrOrderFinalized
+	}
+	o.Status, o.FailReason, o.PaidByUserID, o.UpdatedAt = next, reason, userID, now
+	if next == domain.StatusFailed {
+		s.metrics.Payment(o.AppID, PaymentInsufficientFunds)
+		return o, domain.ErrInsufficientFunds
+	}
+	s.metrics.Payment(o.AppID, PaymentSucceeded)
+	return o, nil
+}
+
+// QueryOrder returns the merchant's order by app_trans_id.
+func (s *Service) QueryOrder(ctx context.Context, appID, appTransID string) (domain.Order, error) {
+	return s.repo.OrderByAppTrans(ctx, appID, appTransID)
+}
+
+func newToken() string {
+	return strings.ReplaceAll(uuid.Must(uuid.NewV7()).String(), "-", "")
+}
+```
+
+- [ ] **Step 9: Run use-case tests**
+
+Run: `go test ./internal/payment/...`
+Expected: PASS.
+
+- [ ] **Step 10: Implement `internal/payment/adapter/mysql/repository.go`**
+
+```go
+// Package mysql implements the payment repository on MySQL.
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"paylens/internal/payment/domain"
+	"paylens/internal/payment/usecase"
+	"paylens/internal/platform/mysqlx"
+)
+
+var _ usecase.Repository = (*Repository)(nil)
+
+// Repository implements usecase.Repository.
+type Repository struct {
+	db *sql.DB
+}
+
+// NewRepository returns a Repository on db (database paylens_payment).
+func NewRepository(db *sql.DB) *Repository { return &Repository{db: db} }
+
+const orderColumns = `order_token, app_id, app_trans_id, app_user, amount, description, callback_url,
+	status, fail_reason, paid_by_user_id, created_at, updated_at`
+
+// GetApp returns the app with its keys.
+func (r *Repository) GetApp(ctx context.Context, appID string) (domain.App, error) {
+	var a domain.App
+	err := r.db.QueryRowContext(ctx, `SELECT app_id, name, key1, key2 FROM apps WHERE app_id = ?`, appID).
+		Scan(&a.ID, &a.Name, &a.Key1, &a.Key2)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.App{}, domain.ErrAppNotFound
+	}
+	return a, err
+}
+
+// InsertOrder stores a new order.
+func (r *Repository) InsertOrder(ctx context.Context, o domain.Order) error {
+	_, err := r.db.ExecContext(ctx,
+		`INSERT INTO orders (order_token, app_id, app_trans_id, app_user, amount, description, callback_url,
+		                     status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		o.Token, o.AppID, o.AppTransID, o.AppUser, o.Amount, o.Description, o.CallbackURL,
+		o.Status, o.CreatedAt, o.UpdatedAt)
+	if mysqlx.IsDuplicateKey(err) {
+		return usecase.ErrDuplicateOrder
+	}
+	return err
+}
+
+// OrderByAppTrans returns the order for the merchant's app_trans_id.
+func (r *Repository) OrderByAppTrans(ctx context.Context, appID, appTransID string) (domain.Order, error) {
+	return scanOrder(r.db.QueryRowContext(ctx,
+		`SELECT `+orderColumns+` FROM orders WHERE app_id = ? AND app_trans_id = ?`, appID, appTransID))
+}
+
+// OrderByToken returns the order with token.
+func (r *Repository) OrderByToken(ctx context.Context, token string) (domain.Order, error) {
+	return scanOrder(r.db.QueryRowContext(ctx, `SELECT `+orderColumns+` FROM orders WHERE order_token = ?`, token))
+}
+
+func scanOrder(row *sql.Row) (domain.Order, error) {
+	var o domain.Order
+	err := row.Scan(&o.Token, &o.AppID, &o.AppTransID, &o.AppUser, &o.Amount, &o.Description, &o.CallbackURL,
+		&o.Status, &o.FailReason, &o.PaidByUserID, &o.CreatedAt, &o.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Order{}, domain.ErrOrderNotFound
+	}
+	return o, err
+}
+
+// FinalizeOrder updates only a still-PENDING order.
+func (r *Repository) FinalizeOrder(ctx context.Context, token string, status domain.Status, failReason, userID string, at time.Time) (bool, error) {
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE orders SET status = ?, fail_reason = ?, paid_by_user_id = ?, updated_at = ?
+		  WHERE order_token = ? AND status = ?`,
+		status, failReason, userID, at, token, domain.StatusPending)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+```
+
+- [ ] **Step 11: Implement `internal/payment/adapter/walletclient/client.go`**
+
+```go
+// Package walletclient calls wallet-svc for payment-svc.
+package walletclient
+
+import (
+	"context"
+
+	walletv1 "paylens/gen/paylens/wallet/v1"
+	"paylens/internal/payment/domain"
+	"paylens/internal/platform/apierr"
+)
+
+// Client implements usecase.WalletClient.
+type Client struct {
+	c walletv1.WalletServiceClient
+}
+
+// New returns a Client over c.
+func New(c walletv1.WalletServiceClient) *Client { return &Client{c: c} }
+
+// Pay charges the user, translating wallet reasons into payment errors.
+func (w *Client) Pay(ctx context.Context, userID, appID string, amount int64, ref string) error {
+	_, err := w.c.Pay(ctx, &walletv1.PayRequest{UserId: userID, AppId: appID, Amount: amount, Ref: ref})
+	switch apierr.ReasonOf(err) {
+	case apierr.InsufficientFunds:
+		return domain.ErrInsufficientFunds
+	case apierr.RefConflict:
+		// The order token was already charged with different parameters,
+		// i.e. another user paid this order first.
+		return domain.ErrOrderFinalized
+	}
+	return err
+}
+```
+
+- [ ] **Step 12: Implement `internal/payment/adapter/prom/metrics.go`**
+
+```go
+// Package prom exposes payment business metrics to Prometheus.
+package prom
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// Metrics implements usecase.Metrics. app_id is a safe label: it only takes
+// values of apps that exist.
 type Metrics struct {
 	ordersCreated *prometheus.CounterVec
 	payments      *prometheus.CounterVec
 }
 
-// app_id is a safe label: it only takes values of apps that exist.
-func NewMetrics(reg prometheus.Registerer) *Metrics {
+// New registers the payment metrics on reg.
+func New(reg prometheus.Registerer) *Metrics {
 	f := promauto.With(reg)
 	return &Metrics{
 		ordersCreated: f.NewCounterVec(prometheus.CounterOpts{
@@ -4489,271 +5071,60 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"app_id", "result"}),
 	}
 }
+
+// OrderCreated counts a new order.
+func (m *Metrics) OrderCreated(appID string) { m.ordersCreated.WithLabelValues(appID).Inc() }
+
+// Payment counts a pay attempt.
+func (m *Metrics) Payment(appID, result string) { m.payments.WithLabelValues(appID, result).Inc() }
 ```
 
-- [ ] **Step 5: Implement `internal/payment/service.go`**
+- [ ] **Step 13: Write the failing adapter test** `internal/payment/adapter/grpc/server_test.go`
 
 ```go
-package payment
+package grpc
 
 import (
 	"context"
 	"errors"
-	"regexp"
-	"strings"
-	"time"
+	"log/slog"
+	"testing"
 
-	"github.com/google/uuid"
-)
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-type Store interface {
-	GetApp(ctx context.Context, appID string) (App, error)
-	// InsertOrder returns ErrDuplicate when (app_id, app_trans_id) exists.
-	InsertOrder(ctx context.Context, o Order) error
-	OrderByAppTrans(ctx context.Context, appID, appTransID string) (Order, error)
-	OrderByToken(ctx context.Context, token string) (Order, error)
-	// FinalizeOrder moves a PENDING order to status; false means it was no
-	// longer PENDING.
-	FinalizeOrder(ctx context.Context, token string, status Status, failReason, userID string, at time.Time) (bool, error)
-}
-
-type WalletPayer interface {
-	// Pay returns ErrInsufficientFunds or ErrOrderFinalized for business
-	// outcomes; anything else is an infrastructure error.
-	Pay(ctx context.Context, userID, appID string, amount int64, ref string) error
-}
-
-type Service struct {
-	store   Store
-	wallet  WalletPayer
-	metrics *Metrics
-	now     func() time.Time
-}
-
-func NewService(store Store, wallet WalletPayer, m *Metrics) *Service {
-	return &Service{store: store, wallet: wallet, metrics: m, now: time.Now}
-}
-
-type CreateOrderInput struct {
-	AppID       string
-	AppTransID  string
-	AppUser     string
-	Amount      int64
-	Description string
-	CallbackURL string
-}
-
-// app_trans_id = yymmdd_<merchant reference>
-var appTransIDPattern = regexp.MustCompile(`^\d{6}_[A-Za-z0-9-]{1,32}$`)
-
-func (s *Service) GetApp(ctx context.Context, appID string) (App, error) {
-	return s.store.GetApp(ctx, appID)
-}
-
-func (s *Service) CreateOrder(ctx context.Context, in CreateOrderInput) (Order, bool, error) {
-	if in.Amount <= 0 || in.AppUser == "" || !appTransIDPattern.MatchString(in.AppTransID) {
-		return Order{}, false, ErrInvalidArgument
-	}
-	if _, err := s.store.GetApp(ctx, in.AppID); err != nil {
-		return Order{}, false, err
-	}
-	now := s.now().UTC().Truncate(time.Millisecond)
-	o := Order{
-		Token: newToken(), AppID: in.AppID, AppTransID: in.AppTransID, AppUser: in.AppUser,
-		Amount: in.Amount, Description: in.Description, CallbackURL: in.CallbackURL,
-		Status: StatusPending, CreatedAt: now, UpdatedAt: now,
-	}
-	err := s.store.InsertOrder(ctx, o)
-	if errors.Is(err, ErrDuplicate) {
-		existing, err := s.store.OrderByAppTrans(ctx, in.AppID, in.AppTransID)
-		return existing, true, err
-	}
-	if err != nil {
-		return Order{}, false, err
-	}
-	s.metrics.ordersCreated.WithLabelValues(in.AppID).Inc()
-	return o, false, nil
-}
-
-func (s *Service) PayOrder(ctx context.Context, token, userID string) (Order, error) {
-	if token == "" || userID == "" {
-		return Order{}, ErrInvalidArgument
-	}
-	o, err := s.store.OrderByToken(ctx, token)
-	if err != nil {
-		return Order{}, err
-	}
-	if o.Status != StatusPending {
-		return o, ErrOrderFinalized
-	}
-
-	// The order token is the wallet ref, so a retried or concurrent pay can
-	// never charge twice.
-	payErr := s.wallet.Pay(ctx, userID, o.AppID, o.Amount, o.Token)
-	next, reason := StatusSucceeded, ""
-	switch {
-	case payErr == nil:
-	case errors.Is(payErr, ErrInsufficientFunds):
-		next, reason = StatusFailed, FailReasonInsufficientFunds
-	default:
-		// Includes ErrOrderFinalized (another user's pay won the ref) and
-		// outages; the order stays PENDING and the outcome is decided later.
-		s.metrics.payments.WithLabelValues(o.AppID, "error").Inc()
-		return o, payErr
-	}
-	if !o.Status.CanTransitionTo(next) {
-		return o, ErrOrderFinalized
-	}
-
-	now := s.now().UTC().Truncate(time.Millisecond)
-	ok, err := s.store.FinalizeOrder(ctx, token, next, reason, userID, now)
-	if err != nil {
-		return o, err
-	}
-	if !ok {
-		cur, err := s.store.OrderByToken(ctx, token)
-		if err != nil {
-			return o, err
-		}
-		return cur, ErrOrderFinalized
-	}
-	o.Status, o.FailReason, o.PaidByUserID, o.UpdatedAt = next, reason, userID, now
-	if next == StatusFailed {
-		s.metrics.payments.WithLabelValues(o.AppID, "insufficient_funds").Inc()
-		return o, ErrInsufficientFunds
-	}
-	s.metrics.payments.WithLabelValues(o.AppID, "succeeded").Inc()
-	return o, nil
-}
-
-func (s *Service) QueryOrder(ctx context.Context, appID, appTransID string) (Order, error) {
-	return s.store.OrderByAppTrans(ctx, appID, appTransID)
-}
-
-func newToken() string {
-	return strings.ReplaceAll(uuid.Must(uuid.NewV7()).String(), "-", "")
-}
-```
-
-- [ ] **Step 6: Run unit tests**
-
-Run: `go test ./internal/payment/`
-Expected: PASS.
-
-- [ ] **Step 7: Implement `internal/payment/store.go`**
-
-```go
-package payment
-
-import (
-	"context"
-	"database/sql"
-	"errors"
-	"time"
-
-	"paylens/internal/platform/mysqlx"
-)
-
-type SQLStore struct {
-	db *sql.DB
-}
-
-func NewSQLStore(db *sql.DB) *SQLStore { return &SQLStore{db: db} }
-
-const orderColumns = `order_token, app_id, app_trans_id, app_user, amount, description, callback_url,
-	status, fail_reason, paid_by_user_id, created_at, updated_at`
-
-func (s *SQLStore) GetApp(ctx context.Context, appID string) (App, error) {
-	var a App
-	err := s.db.QueryRowContext(ctx, `SELECT app_id, name, key1, key2 FROM apps WHERE app_id = ?`, appID).
-		Scan(&a.ID, &a.Name, &a.Key1, &a.Key2)
-	if errors.Is(err, sql.ErrNoRows) {
-		return App{}, ErrAppNotFound
-	}
-	return a, err
-}
-
-func (s *SQLStore) InsertOrder(ctx context.Context, o Order) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO orders (order_token, app_id, app_trans_id, app_user, amount, description, callback_url,
-		                     status, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		o.Token, o.AppID, o.AppTransID, o.AppUser, o.Amount, o.Description, o.CallbackURL,
-		o.Status, o.CreatedAt, o.UpdatedAt)
-	if mysqlx.IsDuplicateKey(err) {
-		return ErrDuplicate
-	}
-	return err
-}
-
-func (s *SQLStore) OrderByAppTrans(ctx context.Context, appID, appTransID string) (Order, error) {
-	return scanOrder(s.db.QueryRowContext(ctx,
-		`SELECT `+orderColumns+` FROM orders WHERE app_id = ? AND app_trans_id = ?`, appID, appTransID))
-}
-
-func (s *SQLStore) OrderByToken(ctx context.Context, token string) (Order, error) {
-	return scanOrder(s.db.QueryRowContext(ctx, `SELECT `+orderColumns+` FROM orders WHERE order_token = ?`, token))
-}
-
-func scanOrder(row *sql.Row) (Order, error) {
-	var o Order
-	err := row.Scan(&o.Token, &o.AppID, &o.AppTransID, &o.AppUser, &o.Amount, &o.Description, &o.CallbackURL,
-		&o.Status, &o.FailReason, &o.PaidByUserID, &o.CreatedAt, &o.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Order{}, ErrOrderNotFound
-	}
-	return o, err
-}
-
-func (s *SQLStore) FinalizeOrder(ctx context.Context, token string, status Status, failReason, userID string, at time.Time) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE orders SET status = ?, fail_reason = ?, paid_by_user_id = ?, updated_at = ?
-		  WHERE order_token = ? AND status = ?`,
-		status, failReason, userID, at, token, StatusPending)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == 1, err
-}
-```
-
-- [ ] **Step 8: Implement `internal/payment/walletclient.go`**
-
-```go
-package payment
-
-import (
-	"context"
-
-	walletv1 "paylens/gen/paylens/wallet/v1"
+	"paylens/internal/payment/domain"
 	"paylens/internal/platform/apierr"
 )
 
-type WalletClient struct {
-	c walletv1.WalletServiceClient
-}
-
-func NewWalletClient(c walletv1.WalletServiceClient) *WalletClient { return &WalletClient{c: c} }
-
-func (w *WalletClient) Pay(ctx context.Context, userID, appID string, amount int64, ref string) error {
-	_, err := w.c.Pay(ctx, &walletv1.PayRequest{UserId: userID, AppId: appID, Amount: amount, Ref: ref})
-	switch apierr.ReasonOf(err) {
-	case apierr.InsufficientFunds:
-		return ErrInsufficientFunds
-	case apierr.RefConflict:
-		// The order token was already charged with different parameters,
-		// i.e. another user paid this order first.
-		return ErrOrderFinalized
+func TestToStatus(t *testing.T) {
+	s := NewServer(nil, slog.New(slog.DiscardHandler))
+	tests := []struct {
+		err    error
+		code   codes.Code
+		reason string
+	}{
+		{domain.ErrInvalidArgument, codes.InvalidArgument, apierr.InvalidArgument},
+		{domain.ErrAppNotFound, codes.NotFound, apierr.AppNotFound},
+		{domain.ErrOrderNotFound, codes.NotFound, apierr.OrderNotFound},
+		{domain.ErrOrderFinalized, codes.FailedPrecondition, apierr.OrderFinalized},
+		{domain.ErrInsufficientFunds, codes.FailedPrecondition, apierr.InsufficientFunds},
+		{errors.New("sql: boom"), codes.Internal, ""},
 	}
-	return err
+	for _, tt := range tests {
+		err := s.toStatus(context.Background(), tt.err)
+		if status.Code(err) != tt.code || apierr.ReasonOf(err) != tt.reason {
+			t.Errorf("toStatus(%v) = %v / %q", tt.err, status.Code(err), apierr.ReasonOf(err))
+		}
+	}
 }
 ```
 
-- [ ] **Step 9: Implement `internal/payment/grpc.go`**
+- [ ] **Step 14: Implement `internal/payment/adapter/grpc/server.go`**
 
 ```go
-package payment
+// Package grpc exposes the payment use cases as paymentv1.PaymentService.
+package grpc
 
 import (
 	"context"
@@ -4764,61 +5135,65 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	paymentv1 "paylens/gen/paylens/payment/v1"
+	"paylens/internal/payment/domain"
+	"paylens/internal/payment/usecase"
 	"paylens/internal/platform/apierr"
 )
 
-type GRPCServer struct {
+// Server implements paymentv1.PaymentServiceServer.
+type Server struct {
 	paymentv1.UnimplementedPaymentServiceServer
-	svc *Service
+	svc *usecase.Service
 	log *slog.Logger
 }
 
-func NewGRPCServer(svc *Service, log *slog.Logger) *GRPCServer {
-	return &GRPCServer{svc: svc, log: log}
+// NewServer returns a Server backed by svc.
+func NewServer(svc *usecase.Service, log *slog.Logger) *Server {
+	return &Server{svc: svc, log: log}
 }
 
-func (g *GRPCServer) GetApp(ctx context.Context, req *paymentv1.GetAppRequest) (*paymentv1.GetAppResponse, error) {
-	a, err := g.svc.GetApp(ctx, req.GetAppId())
+func (s *Server) GetApp(ctx context.Context, req *paymentv1.GetAppRequest) (*paymentv1.GetAppResponse, error) {
+	a, err := s.svc.GetApp(ctx, req.GetAppId())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &paymentv1.GetAppResponse{App: &paymentv1.App{AppId: a.ID, Name: a.Name, Key1: a.Key1, Key2: a.Key2}}, nil
 }
 
-func (g *GRPCServer) CreateOrder(ctx context.Context, req *paymentv1.CreateOrderRequest) (*paymentv1.CreateOrderResponse, error) {
-	o, dup, err := g.svc.CreateOrder(ctx, CreateOrderInput{
+func (s *Server) CreateOrder(ctx context.Context, req *paymentv1.CreateOrderRequest) (*paymentv1.CreateOrderResponse, error) {
+	o, dup, err := s.svc.CreateOrder(ctx, usecase.CreateOrderInput{
 		AppID: req.GetAppId(), AppTransID: req.GetAppTransId(), AppUser: req.GetAppUser(),
 		Amount: req.GetAmount(), Description: req.GetDescription(), CallbackURL: req.GetCallbackUrl(),
 	})
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &paymentv1.CreateOrderResponse{Order: toProto(o), Duplicate: dup}, nil
 }
 
-func (g *GRPCServer) PayOrder(ctx context.Context, req *paymentv1.PayOrderRequest) (*paymentv1.PayOrderResponse, error) {
-	o, err := g.svc.PayOrder(ctx, req.GetOrderToken(), req.GetUserId())
+func (s *Server) PayOrder(ctx context.Context, req *paymentv1.PayOrderRequest) (*paymentv1.PayOrderResponse, error) {
+	o, err := s.svc.PayOrder(ctx, req.GetOrderToken(), req.GetUserId())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &paymentv1.PayOrderResponse{Order: toProto(o)}, nil
 }
 
-func (g *GRPCServer) QueryOrder(ctx context.Context, req *paymentv1.QueryOrderRequest) (*paymentv1.QueryOrderResponse, error) {
-	o, err := g.svc.QueryOrder(ctx, req.GetAppId(), req.GetAppTransId())
+func (s *Server) QueryOrder(ctx context.Context, req *paymentv1.QueryOrderRequest) (*paymentv1.QueryOrderResponse, error) {
+	o, err := s.svc.QueryOrder(ctx, req.GetAppId(), req.GetAppTransId())
 	if err != nil {
-		return nil, g.toStatus(ctx, err)
+		return nil, s.toStatus(ctx, err)
 	}
 	return &paymentv1.QueryOrderResponse{Order: toProto(o)}, nil
 }
 
-var statusToProto = map[Status]paymentv1.OrderStatus{
-	StatusPending:   paymentv1.OrderStatus_ORDER_STATUS_PENDING,
-	StatusSucceeded: paymentv1.OrderStatus_ORDER_STATUS_SUCCEEDED,
-	StatusFailed:    paymentv1.OrderStatus_ORDER_STATUS_FAILED,
+var statusToProto = map[domain.Status]paymentv1.OrderStatus{
+	domain.StatusPending:   paymentv1.OrderStatus_ORDER_STATUS_PENDING,
+	domain.StatusSucceeded: paymentv1.OrderStatus_ORDER_STATUS_SUCCEEDED,
+	domain.StatusFailed:    paymentv1.OrderStatus_ORDER_STATUS_FAILED,
 }
 
-func toProto(o Order) *paymentv1.Order {
+func toProto(o domain.Order) *paymentv1.Order {
 	return &paymentv1.Order{
 		OrderToken: o.Token, AppId: o.AppID, AppTransId: o.AppTransID, AppUser: o.AppUser,
 		Amount: o.Amount, Description: o.Description, CallbackUrl: o.CallbackURL,
@@ -4827,25 +5202,25 @@ func toProto(o Order) *paymentv1.Order {
 	}
 }
 
-func (g *GRPCServer) toStatus(ctx context.Context, err error) error {
+func (s *Server) toStatus(ctx context.Context, err error) error {
 	switch {
-	case errors.Is(err, ErrInvalidArgument):
+	case errors.Is(err, domain.ErrInvalidArgument):
 		return apierr.New(codes.InvalidArgument, apierr.InvalidArgument, err.Error())
-	case errors.Is(err, ErrAppNotFound):
+	case errors.Is(err, domain.ErrAppNotFound):
 		return apierr.New(codes.NotFound, apierr.AppNotFound, err.Error())
-	case errors.Is(err, ErrOrderNotFound):
+	case errors.Is(err, domain.ErrOrderNotFound):
 		return apierr.New(codes.NotFound, apierr.OrderNotFound, err.Error())
-	case errors.Is(err, ErrOrderFinalized):
+	case errors.Is(err, domain.ErrOrderFinalized):
 		return apierr.New(codes.FailedPrecondition, apierr.OrderFinalized, err.Error())
-	case errors.Is(err, ErrInsufficientFunds):
+	case errors.Is(err, domain.ErrInsufficientFunds):
 		return apierr.New(codes.FailedPrecondition, apierr.InsufficientFunds, err.Error())
 	default:
-		return apierr.Unexpected(ctx, g.log, err)
+		return apierr.Unexpected(ctx, s.log, err)
 	}
 }
 ```
 
-- [ ] **Step 10: Implement `cmd/payment-svc/main.go`**
+- [ ] **Step 15: Implement `cmd/payment-svc/main.go`** (composition root)
 
 ```go
 package main
@@ -4859,7 +5234,11 @@ import (
 
 	paymentv1 "paylens/gen/paylens/payment/v1"
 	walletv1 "paylens/gen/paylens/wallet/v1"
-	"paylens/internal/payment"
+	paymentgrpc "paylens/internal/payment/adapter/grpc"
+	paymentmysql "paylens/internal/payment/adapter/mysql"
+	"paylens/internal/payment/adapter/prom"
+	"paylens/internal/payment/adapter/walletclient"
+	"paylens/internal/payment/usecase"
 	"paylens/internal/platform/config"
 	"paylens/internal/platform/grpcx"
 	"paylens/internal/platform/mysqlx"
@@ -4904,22 +5283,22 @@ func run() error {
 	}
 	defer walletConn.Close()
 
-	svc := payment.NewService(payment.NewSQLStore(db),
-		payment.NewWalletClient(walletv1.NewWalletServiceClient(walletConn)), payment.NewMetrics(tel.Registry))
+	svc := usecase.NewService(paymentmysql.NewRepository(db),
+		walletclient.New(walletv1.NewWalletServiceClient(walletConn)), prom.New(tel.Registry))
 	gs := grpcx.NewServer(tel)
-	paymentv1.RegisterPaymentServiceServer(gs, payment.NewGRPCServer(svc, tel.Logger))
+	paymentv1.RegisterPaymentServiceServer(gs, paymentgrpc.NewServer(svc, tel.Logger))
 	admin := &http.Server{Addr: cfg.HTTPAddr, Handler: obs.AdminHandler(tel, db.PingContext), ReadHeaderTimeout: 5 * time.Second}
 
 	return runner.Run(ctx, tel.Logger, runner.GRPC("grpc", cfg.GRPCAddr, gs), runner.HTTP("admin", admin))
 }
 ```
 
-- [ ] **Step 11: Verify**
+- [ ] **Step 16: Verify**
 
-Run: `go mod tidy && go vet ./... && go test ./internal/payment/`
+Run: `go mod tidy && go vet ./... && go test ./internal/payment/...`
 Expected: PASS, vet clean.
 
-- [ ] **Step 12: Checkpoint** — `git status` shows only this task's files. Do not commit yet: the phase is committed once at its gate.
+- [ ] **Step 17: Checkpoint** — `git status` shows only this task's files. Do not commit yet: the phase is committed once at its gate.
 
 ---
 
