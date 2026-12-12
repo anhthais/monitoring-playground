@@ -42,6 +42,7 @@ func TestUnexpectedKeepsOutageCodes(t *testing.T) {
 	}{
 		{status.Error(codes.Unavailable, "wallet down"), codes.Unavailable},
 		{fmt.Errorf("call: %w", context.DeadlineExceeded), codes.DeadlineExceeded},
+		{status.Error(codes.Canceled, "caller gave up"), codes.Canceled},
 		{errors.New("sql: boom"), codes.Internal},
 	}
 	for _, tt := range tests {

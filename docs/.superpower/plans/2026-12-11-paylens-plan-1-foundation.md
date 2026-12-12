@@ -25,12 +25,8 @@
   - `internal/<svc>/adapter/{grpc,mysql,<dep>client}`: inbound and outbound adapters that implement or call the ports.
   - `cmd/<svc>/main.go` is the composition root and the only place adapters are wired.
   - `internal/platform/*` holds shared infrastructure libraries.
-  - Tasks 9–12 are written in this layout.
-  - Task 13 still shows the old flat layout. Re-write it to the map below at the start of Phase E, keeping the same behaviour and tests:
-
-    | Old file | New location |
-    |---|---|
-    | `internal/gateway/*` | `internal/gateway/adapter/http/` (router, MAC/JWT middleware, handlers, response mapping) and `internal/gateway/adapter/prom/`. The gateway owns no business rules, so it has no domain or usecase layer. |
+  - Tasks 9–13 are written in this layout.
+  - api-gateway owns no business rules, so it has only `internal/gateway/adapter/rest` (inbound HTTP) and `internal/gateway/adapter/prom`.
 - **Comments:** do not over-comment.
   - Give each exported function a short doc comment saying what it does.
   - Comment only logic that is genuinely non-obvious: locking order, idempotency, retry-on-duplicate, MySQL SET evaluation order, timing equalisation.
@@ -70,7 +66,7 @@ internal/platform/
 internal/<svc>/domain/      entities + pure rules (wallet, user, payment)
 internal/<svc>/usecase/     application services + ports
 internal/<svc>/adapter/     grpc (inbound), mysql, prom, walletclient (outbound)
-internal/gateway/adapter/   http (routes, auth, response mapping), prom
+internal/gateway/adapter/   rest (routes, auth, response mapping), prom
 cmd/{wallet-svc,user-svc,payment-svc,api-gateway}/main.go
 deploy/docker-compose.yml
 deploy/mysql/init/{01-schema.sql,02-seed.sql}
@@ -642,6 +638,7 @@ func TestUnexpectedKeepsOutageCodes(t *testing.T) {
 	}{
 		{status.Error(codes.Unavailable, "wallet down"), codes.Unavailable},
 		{fmt.Errorf("call: %w", context.DeadlineExceeded), codes.DeadlineExceeded},
+		{status.Error(codes.Canceled, "caller gave up"), codes.Canceled},
 		{errors.New("sql: boom"), codes.Internal},
 	}
 	for _, tt := range tests {
@@ -751,15 +748,16 @@ func ReasonOf(err error) string {
 }
 
 // Unexpected converts an error with no domain meaning into a gRPC status.
-// Dependency outages keep their code so callers and metrics can tell "down"
-// from "bug"; everything else is logged and hidden behind Internal.
+// Outages and abandoned calls keep their code, unlogged, so callers and
+// metrics can tell "down" from "bug"; everything else is logged and hidden
+// behind Internal.
 func Unexpected(ctx context.Context, log *slog.Logger, err error) error {
 	switch code := status.Code(err); {
 	case errors.Is(err, context.DeadlineExceeded):
 		return status.Error(codes.DeadlineExceeded, "deadline exceeded")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")
-	case code == codes.Unavailable || code == codes.DeadlineExceeded:
+	case code == codes.Unavailable || code == codes.DeadlineExceeded || code == codes.Canceled:
 		return status.Error(code, "dependency unavailable")
 	}
 	log.ErrorContext(ctx, "unexpected error", "err", err)
@@ -5309,24 +5307,49 @@ Expected: PASS, vet clean.
 ### Task 13: api-gateway — merchant (MAC) and app (JWT) routes
 
 **Files:**
-- Create: `internal/gateway/gateway.go`, `internal/gateway/response.go`, `internal/gateway/auth.go`, `internal/gateway/merchant.go`, `internal/gateway/app.go`, `internal/gateway/metrics.go`, `cmd/api-gateway/main.go`
-- Test: `internal/gateway/gateway_test.go`
+- Create:
+  - `internal/gateway/adapter/rest/router.go`, `response.go`, `auth.go`, `merchant.go`, `app.go`
+  - `internal/gateway/adapter/prom/metrics.go`
+  - `cmd/api-gateway/main.go`
+- Test: `internal/gateway/adapter/rest/router_test.go`
+
+**Layering:**
+- The gateway owns no business rules, so it has no domain or usecase layer.
+- `adapter/rest` is the inbound HTTP adapter. It authenticates the request, translates it to gRPC, and maps the result to `return_code` / `sub_return_code`.
+- It declares its own `Metrics` port, which `adapter/prom` implements.
+- The package is named `rest`, not `http`, so it never shadows `net/http`.
 
 **Interfaces:**
-- Consumes: generated clients `paymentv1.PaymentServiceClient`, `userv1.UserServiceClient`, `walletv1.WalletServiceClient`; `authjwt.Verifier`; `sign`; `apierr`; `httpx`; `grpcx`; `runner`; `config`; `obs`
+- Consumes:
+  - generated clients `paymentv1.PaymentServiceClient`, `userv1.UserServiceClient`, `walletv1.WalletServiceClient`
+  - `authjwt.Verifier`, `sign`, `apierr`, `httpx`, `grpcx`, `runner`, `config`, `obs`
 - Produces:
-  - `gateway.Deps{Payment, User, Wallet clients; Verifier *authjwt.Verifier; Metrics *Metrics; AppKeyTTL, RequestTimeout time.Duration}`
-  - `gateway.Register(r *gin.RouterGroup, d Deps)`; `gateway.NewMetrics(reg prometheus.Registerer) *Metrics`
-  - Routes: `POST /merchant/v2/orders`, `POST /merchant/v2/orders/query`, `POST /app/v1/auth/register`, `POST /app/v1/auth/login`, `GET /app/v1/me`, `GET /app/v1/me/balance`, `GET /app/v1/me/transactions`, `POST /app/v1/topup`, `POST /app/v1/orders/:order_token/pay`
-  - metrics `paylens_mac_verify_failed_total{app_id}` (`unknown` for apps that don't exist), `paylens_jwt_verify_failed_total{reason}`
-  - binary env: `PAYMENT_ADDR`, `USER_ADDR`, `WALLET_ADDR`, `JWT_PUBLIC_KEY_PATH` (required), `APP_KEY_CACHE_TTL` (60s), `REQUEST_TIMEOUT` (5s)
+  - `rest.Metrics` interface: `MACFailed(appID string)`, `JWTFailed(reason string)`
+  - `rest.Deps{Payment, User, Wallet clients; Verifier *authjwt.Verifier; Metrics Metrics; AppKeyTTL, RequestTimeout time.Duration}`
+  - `rest.Register(r *gin.RouterGroup, d Deps)`
+  - Routes:
+    - `POST /merchant/v2/orders`
+    - `POST /merchant/v2/orders/query`
+    - `POST /app/v1/auth/register`
+    - `POST /app/v1/auth/login`
+    - `GET /app/v1/me`
+    - `GET /app/v1/me/balance`
+    - `GET /app/v1/me/transactions`
+    - `POST /app/v1/topup`
+    - `POST /app/v1/orders/:order_token/pay`
+  - `prom.New(reg) *Metrics`, with metrics `paylens_mac_verify_failed_total{app_id}` (`unknown` for apps that don't exist) and `paylens_jwt_verify_failed_total{reason}`
+  - Binary env: `PAYMENT_ADDR`, `USER_ADDR`, `WALLET_ADDR` and `JWT_PUBLIC_KEY_PATH` (all required); `APP_KEY_CACHE_TTL` (default `60s`); `REQUEST_TIMEOUT` (default `5s`)
 
-HTTP status rule: success 200; client errors 4xx; business decline (insufficient funds) 200 with `return_code=2`; infrastructure trouble 503 with `return_code=3` ("result unknown, query later").
+**HTTP status rules:**
+- Success: 200.
+- Client errors: 4xx.
+- Business decline (insufficient funds): 200 with `return_code=2`.
+- Infrastructure trouble: 503 with `return_code=3`, meaning "result unknown, query later".
 
-- [ ] **Step 1: Write the failing test** `internal/gateway/gateway_test.go`
+- [ ] **Step 1: Write the failing test** `internal/gateway/adapter/rest/router_test.go`
 
 ```go
-package gateway
+package rest
 
 import (
 	"bytes"
@@ -5334,12 +5357,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -5376,9 +5398,18 @@ func (f *fakePayment) PayOrder(_ context.Context, _ *paymentv1.PayOrderRequest, 
 	return &paymentv1.PayOrderResponse{Order: &paymentv1.Order{OrderToken: "tok-1", Status: paymentv1.OrderStatus_ORDER_STATUS_SUCCEEDED}}, nil
 }
 
+type fakeMetrics struct {
+	mu  sync.Mutex
+	mac map[string]int
+	jwt map[string]int
+}
+
+func (m *fakeMetrics) MACFailed(appID string)  { m.mu.Lock(); m.mac[appID]++; m.mu.Unlock() }
+func (m *fakeMetrics) JWTFailed(reason string) { m.mu.Lock(); m.jwt[reason]++; m.mu.Unlock() }
+
 type harness struct {
 	engine  *gin.Engine
-	metrics *Metrics
+	metrics *fakeMetrics
 	token   string
 }
 
@@ -5394,7 +5425,7 @@ func newHarness(t *testing.T, fp *fakePayment) harness {
 
 	gin.SetMode(gin.TestMode)
 	e := gin.New()
-	m := NewMetrics(prometheus.NewRegistry())
+	m := &fakeMetrics{mac: map[string]int{}, jwt: map[string]int{}}
 	Register(e.Group(""), Deps{Payment: fp, Verifier: ver, Metrics: m, AppKeyTTL: time.Minute, RequestTimeout: time.Second})
 	return harness{engine: e, metrics: m, token: tok}
 }
@@ -5442,8 +5473,8 @@ func TestCreateOrderRejectsBadMAC(t *testing.T) {
 	if code != 400 || env.ReturnCode != 2 || env.SubReturnCode != subInvalidMAC {
 		t.Fatalf("%d %+v", code, env)
 	}
-	if got := testutil.ToFloat64(h.metrics.macFailed.WithLabelValues("1001")); got != 1 {
-		t.Fatalf("mac failures = %v", got)
+	if h.metrics.mac["1001"] != 1 {
+		t.Fatalf("mac failures = %v", h.metrics.mac)
 	}
 }
 
@@ -5453,8 +5484,8 @@ func TestCreateOrderUnknownAppIsLabelledUnknown(t *testing.T) {
 	if code != 400 || env.SubReturnCode != subAppNotFound {
 		t.Fatalf("%d %+v", code, env)
 	}
-	if got := testutil.ToFloat64(h.metrics.macFailed.WithLabelValues("unknown")); got != 1 {
-		t.Fatalf("unknown-app mac failures = %v", got)
+	if h.metrics.mac["unknown"] != 1 || h.metrics.mac["9999"] != 0 {
+		t.Fatalf("mac failures = %v, want only \"unknown\"", h.metrics.mac)
 	}
 }
 
@@ -5464,8 +5495,8 @@ func TestPayRequiresToken(t *testing.T) {
 	if code != 401 || env.SubReturnCode != subUnauthenticated {
 		t.Fatalf("%d %+v", code, env)
 	}
-	if got := testutil.ToFloat64(h.metrics.jwtFailed.WithLabelValues(authjwt.ReasonMissing)); got != 1 {
-		t.Fatalf("jwt failures = %v", got)
+	if h.metrics.jwt[authjwt.ReasonMissing] != 1 {
+		t.Fatalf("jwt failures = %v", h.metrics.jwt)
 	}
 }
 
@@ -5495,43 +5526,13 @@ func TestPayOutcomes(t *testing.T) {
 
 - [ ] **Step 2: Run to verify it fails**
 
-Run: `go test ./internal/gateway/`
+Run: `go test ./internal/gateway/...`
 Expected: FAIL — `undefined: Register`.
 
-- [ ] **Step 3: Implement `internal/gateway/metrics.go`**
+- [ ] **Step 3: Implement `internal/gateway/adapter/rest/response.go`**
 
 ```go
-package gateway
-
-import (
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
-)
-
-type Metrics struct {
-	macFailed *prometheus.CounterVec
-	jwtFailed *prometheus.CounterVec
-}
-
-func NewMetrics(reg prometheus.Registerer) *Metrics {
-	f := promauto.With(reg)
-	return &Metrics{
-		macFailed: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "paylens_mac_verify_failed_total",
-			Help: "Merchant requests rejected for a bad MAC; app_id is \"unknown\" for apps that do not exist.",
-		}, []string{"app_id"}),
-		jwtFailed: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "paylens_jwt_verify_failed_total",
-			Help: "App requests rejected for a missing, expired or invalid access token.",
-		}, []string{"reason"}),
-	}
-}
-```
-
-- [ ] **Step 4: Implement `internal/gateway/response.go`**
-
-```go
-package gateway
+package rest
 
 import (
 	"log/slog"
@@ -5649,10 +5650,10 @@ func toOrderView(o *paymentv1.Order) orderView {
 }
 ```
 
-- [ ] **Step 5: Implement `internal/gateway/auth.go`**
+- [ ] **Step 4: Implement `internal/gateway/adapter/rest/auth.go`**
 
 ```go
-package gateway
+package rest
 
 import (
 	"context"
@@ -5712,13 +5713,13 @@ func (h *handler) verifyMAC(c *gin.Context, appID, mac string, fields []string) 
 	if err != nil {
 		if apierr.ReasonOf(err) == apierr.AppNotFound {
 			// Never label with an arbitrary client-supplied id.
-			h.metrics.macFailed.WithLabelValues("unknown").Inc()
+			h.metrics.MACFailed("unknown")
 		}
 		writeError(c, err)
 		return false
 	}
 	if !sign.Verify(app.GetKey1(), mac, fields...) {
-		h.metrics.macFailed.WithLabelValues(appID).Inc()
+		h.metrics.MACFailed(appID)
 		writeOutcome(c, outcomeInvalidMAC)
 		return false
 	}
@@ -5735,7 +5736,7 @@ func (h *handler) requireUser(c *gin.Context) {
 		if errors.As(err, &ve) {
 			reason = ve.Reason
 		}
-		h.metrics.jwtFailed.WithLabelValues(reason).Inc()
+		h.metrics.JWTFailed(reason)
 		writeOutcome(c, outcomeUnauthenticated)
 		c.Abort()
 		return
@@ -5745,10 +5746,10 @@ func (h *handler) requireUser(c *gin.Context) {
 }
 ```
 
-- [ ] **Step 6: Implement `internal/gateway/merchant.go`**
+- [ ] **Step 5: Implement `internal/gateway/adapter/rest/merchant.go`**
 
 ```go
-package gateway
+package rest
 
 import (
 	"github.com/gin-gonic/gin"
@@ -5818,10 +5819,10 @@ func (h *handler) queryOrder(c *gin.Context) {
 }
 ```
 
-- [ ] **Step 7: Implement `internal/gateway/app.go`**
+- [ ] **Step 6: Implement `internal/gateway/adapter/rest/app.go`**
 
 ```go
-package gateway
+package rest
 
 import (
 	"strconv"
@@ -5953,14 +5954,13 @@ func (h *handler) payOrder(c *gin.Context) {
 }
 ```
 
-- [ ] **Step 8: Implement `internal/gateway/gateway.go`**
+- [ ] **Step 7: Implement `internal/gateway/adapter/rest/router.go`**
 
 ```go
-// Package gateway is the public HTTP API: merchant routes authenticated by
-// MAC (key1) and app routes authenticated by JWT. It holds no business
-// logic; it authenticates, translates to gRPC and maps results to
-// return_code / sub_return_code.
-package gateway
+// Package rest is the public HTTP API: merchant routes authenticated by MAC
+// (key1) and app routes authenticated by JWT. It authenticates, translates
+// to gRPC and maps results to return_code / sub_return_code.
+package rest
 
 import (
 	"context"
@@ -5974,12 +5974,19 @@ import (
 	"paylens/internal/platform/authjwt"
 )
 
+// Metrics records authentication failures.
+type Metrics interface {
+	MACFailed(appID string)
+	JWTFailed(reason string)
+}
+
+// Deps are the upstream clients and settings the routes need.
 type Deps struct {
 	Payment        paymentv1.PaymentServiceClient
 	User           userv1.UserServiceClient
 	Wallet         walletv1.WalletServiceClient
 	Verifier       *authjwt.Verifier
-	Metrics        *Metrics
+	Metrics        Metrics
 	AppKeyTTL      time.Duration
 	RequestTimeout time.Duration
 }
@@ -5989,10 +5996,11 @@ type handler struct {
 	user     userv1.UserServiceClient
 	wallet   walletv1.WalletServiceClient
 	verifier *authjwt.Verifier
-	metrics  *Metrics
+	metrics  Metrics
 	keys     *appKeys
 }
 
+// Register mounts the merchant and app routes on r.
 func Register(r *gin.RouterGroup, d Deps) {
 	h := &handler{
 		payment: d.Payment, user: d.User, wallet: d.Wallet,
@@ -6027,12 +6035,51 @@ func withTimeout(d time.Duration) gin.HandlerFunc {
 }
 ```
 
-- [ ] **Step 9: Run the gateway tests**
+- [ ] **Step 8: Run the gateway tests**
 
-Run: `go test ./internal/gateway/`
+Run: `go test ./internal/gateway/...`
 Expected: PASS.
 
-- [ ] **Step 10: Implement `cmd/api-gateway/main.go`**
+- [ ] **Step 9: Implement `internal/gateway/adapter/prom/metrics.go`**
+
+```go
+// Package prom exposes gateway authentication metrics to Prometheus.
+package prom
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+// Metrics implements rest.Metrics.
+type Metrics struct {
+	macFailed *prometheus.CounterVec
+	jwtFailed *prometheus.CounterVec
+}
+
+// New registers the gateway metrics on reg.
+func New(reg prometheus.Registerer) *Metrics {
+	f := promauto.With(reg)
+	return &Metrics{
+		macFailed: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "paylens_mac_verify_failed_total",
+			Help: "Merchant requests rejected for a bad MAC; app_id is \"unknown\" for apps that do not exist.",
+		}, []string{"app_id"}),
+		jwtFailed: f.NewCounterVec(prometheus.CounterOpts{
+			Name: "paylens_jwt_verify_failed_total",
+			Help: "App requests rejected for a missing, expired or invalid access token.",
+		}, []string{"reason"}),
+	}
+}
+
+// MACFailed counts a rejected merchant signature.
+func (m *Metrics) MACFailed(appID string) { m.macFailed.WithLabelValues(appID).Inc() }
+
+// JWTFailed counts a rejected access token.
+func (m *Metrics) JWTFailed(reason string) { m.jwtFailed.WithLabelValues(reason).Inc() }
+```
+
+- [ ] **Step 10: Implement `cmd/api-gateway/main.go`** (composition root)
 
 ```go
 package main
@@ -6047,7 +6094,8 @@ import (
 	paymentv1 "paylens/gen/paylens/payment/v1"
 	userv1 "paylens/gen/paylens/user/v1"
 	walletv1 "paylens/gen/paylens/wallet/v1"
-	"paylens/internal/gateway"
+	"paylens/internal/gateway/adapter/prom"
+	"paylens/internal/gateway/adapter/rest"
 	"paylens/internal/platform/authjwt"
 	"paylens/internal/platform/config"
 	"paylens/internal/platform/grpcx"
@@ -6112,12 +6160,12 @@ func run() error {
 	defer walletConn.Close()
 
 	engine, api := httpx.New(tel, cfg.ServiceName, nil)
-	gateway.Register(api, gateway.Deps{
+	rest.Register(api, rest.Deps{
 		Payment:        paymentv1.NewPaymentServiceClient(paymentConn),
 		User:           userv1.NewUserServiceClient(userConn),
 		Wallet:         walletv1.NewWalletServiceClient(walletConn),
 		Verifier:       verifier,
-		Metrics:        gateway.NewMetrics(tel.Registry),
+		Metrics:        prom.New(tel.Registry),
 		AppKeyTTL:      cfg.AppKeyTTL,
 		RequestTimeout: cfg.RequestTimeout,
 	})
@@ -6296,12 +6344,14 @@ echo "8. ledger sums to zero"
 [[ $(sql "SELECT CAST(SUM(balance) AS SIGNED) FROM paylens_wallet.accounts") == 0 ]] || fail "ledger imbalance"
 
 echo "9. every service exposes Prometheus metrics"
+# Read the whole body first: `curl | grep -q` fails under pipefail when grep exits early.
+metrics() { curl -fsS "localhost:$1/metrics"; }
 for port in 8080 8081 8082 8083; do
-  curl -fsS "localhost:$port/metrics" | grep -q '^go_goroutines' || fail "no /metrics on :$port"
+  grep -q '^go_goroutines' <<<"$(metrics "$port")" || fail "no /metrics on :$port"
 done
-curl -fsS localhost:8080/metrics | grep -q 'http_server_request_duration_seconds_count{.*route="/merchant/v2/orders"' \
+grep -q 'http_server_request_duration_seconds_count{.*route="/merchant/v2/orders"' <<<"$(metrics 8080)" \
   || fail "gateway RED metrics missing"
-curl -fsS localhost:8083/metrics | grep -q '^paylens_ledger_imbalance' || fail "ledger gauge missing"
+grep -q '^paylens_ledger_imbalance' <<<"$(metrics 8083)" || fail "ledger gauge missing"
 
 echo "SMOKE OK"
 ```
@@ -6362,16 +6412,22 @@ Expected: steps 1–9 print and the script ends with `SMOKE OK`.
 
 - [ ] **Step 7: Confirm an outage is logged with a trace id and surfaces as rc=3**
 
-Happy-path requests log nothing, so cause an upstream failure on purpose: stop wallet-svc, then register a user (user-svc needs wallet to open the account).
+Happy-path requests log nothing, so cause an upstream failure on purpose: stop wallet-svc, then register a user (user-svc needs wallet to open the account). Run it with bash; zsh does not word-split `$C`.
 ```bash
-C="docker-compose -f deploy/docker-compose.yml -p paylens"
+C="docker-compose -f deploy/docker-compose.yml -p paylens --profile infra --profile app"
 $C stop wallet-svc
 curl -s -w ' HTTP %{http_code}\n' -XPOST localhost:8080/app/v1/auth/register -H 'Content-Type: application/json' \
-  -d '{"phone":"0911111111","name":"Outage","password":"secret123"}'
+  -d "{\"phone\":\"09$(date +%s | tail -c 9)\",\"name\":\"Outage\",\"password\":\"secret123\"}"
 $C logs --no-log-prefix api-gateway | grep '"level":"ERROR"' | tail -1
+$C logs --no-log-prefix user-svc | grep -c '"level":"ERROR"'
 $C start wallet-svc
 ```
-Expected: `{"return_code":3,"sub_return_code":-99,...} HTTP 503`. The gateway logs `upstream call failed` as JSON with `trace_id` and `span_id`. user-svc logs nothing: `apierr.Unexpected` passes `Unavailable` through without logging, because an outage of a dependency is the dependency's alert, not a bug here.
+Expected:
+- The response is `{"return_code":3,"sub_return_code":-99,...} HTTP 503`. Timing depends on the gRPC channel state:
+  - fast, with `Unavailable`; or
+  - after `REQUEST_TIMEOUT` (5s), with `DeadlineExceeded`, when user-svc's call waits for a connection until the gateway's deadline cancels it.
+- The gateway logs `upstream call failed` as JSON with `trace_id` and `span_id`.
+- user-svc logs `0` ERROR lines. `apierr.Unexpected` passes `Unavailable`, `DeadlineExceeded` and `Canceled` through without logging: a dependency outage, or a caller giving up, is not a bug here.
 
 - [ ] **Step 8: Full verification**
 

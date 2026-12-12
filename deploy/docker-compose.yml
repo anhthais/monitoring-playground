@@ -1,5 +1,10 @@
 name: paylens
 
+x-go-service: &go-service
+  profiles: [app]
+  restart: unless-stopped
+  mem_limit: 128m
+
 services:
   mysql:
     image: mysql:8.4
@@ -19,6 +24,65 @@ services:
       timeout: 3s
       retries: 30
     mem_limit: 768m
+
+  wallet-svc:
+    <<: *go-service
+    image: paylens/wallet-svc:dev
+    build: { context: .., args: { SERVICE: wallet-svc } }
+    environment:
+      SERVICE_NAME: wallet-svc
+      MYSQL_DSN: paylens:paylens@tcp(mysql:3306)/paylens_wallet?parseTime=true&loc=UTC
+    ports: ["8083:8080", "9093:9090"]
+    depends_on:
+      mysql: { condition: service_healthy }
+
+  user-svc:
+    <<: *go-service
+    image: paylens/user-svc:dev
+    build: { context: .., args: { SERVICE: user-svc } }
+    mem_limit: 256m # bcrypt is CPU and memory hungry
+    environment:
+      SERVICE_NAME: user-svc
+      MYSQL_DSN: paylens:paylens@tcp(mysql:3306)/paylens_user?parseTime=true&loc=UTC
+      WALLET_ADDR: wallet-svc:9090
+      JWT_PRIVATE_KEY_PATH: /keys/jwt_private.pem
+    volumes:
+      - ./dev-keys:/keys:ro
+    ports: ["8081:8080", "9091:9090"]
+    depends_on:
+      mysql: { condition: service_healthy }
+      wallet-svc: { condition: service_started }
+
+  payment-svc:
+    <<: *go-service
+    image: paylens/payment-svc:dev
+    build: { context: .., args: { SERVICE: payment-svc } }
+    environment:
+      SERVICE_NAME: payment-svc
+      MYSQL_DSN: paylens:paylens@tcp(mysql:3306)/paylens_payment?parseTime=true&loc=UTC
+      WALLET_ADDR: wallet-svc:9090
+    ports: ["8082:8080", "9092:9090"]
+    depends_on:
+      mysql: { condition: service_healthy }
+      wallet-svc: { condition: service_started }
+
+  api-gateway:
+    <<: *go-service
+    image: paylens/api-gateway:dev
+    build: { context: .., args: { SERVICE: api-gateway } }
+    environment:
+      SERVICE_NAME: api-gateway
+      PAYMENT_ADDR: payment-svc:9090
+      USER_ADDR: user-svc:9090
+      WALLET_ADDR: wallet-svc:9090
+      JWT_PUBLIC_KEY_PATH: /keys/jwt_public.pem
+    volumes:
+      - ./dev-keys:/keys:ro
+    ports: ["8080:8080"]
+    depends_on:
+      user-svc: { condition: service_started }
+      payment-svc: { condition: service_started }
+      wallet-svc: { condition: service_started }
 
 volumes:
   mysql-data:

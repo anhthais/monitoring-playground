@@ -55,15 +55,16 @@ func ReasonOf(err error) string {
 }
 
 // Unexpected converts an error with no domain meaning into a gRPC status.
-// Dependency outages keep their code so callers and metrics can tell "down"
-// from "bug"; everything else is logged and hidden behind Internal.
+// Outages and abandoned calls keep their code, unlogged, so callers and
+// metrics can tell "down" from "bug"; everything else is logged and hidden
+// behind Internal.
 func Unexpected(ctx context.Context, log *slog.Logger, err error) error {
 	switch code := status.Code(err); {
 	case errors.Is(err, context.DeadlineExceeded):
 		return status.Error(codes.DeadlineExceeded, "deadline exceeded")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "canceled")
-	case code == codes.Unavailable || code == codes.DeadlineExceeded:
+	case code == codes.Unavailable || code == codes.DeadlineExceeded || code == codes.Canceled:
 		return status.Error(code, "dependency unavailable")
 	}
 	log.ErrorContext(ctx, "unexpected error", "err", err)
