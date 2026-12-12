@@ -1,0 +1,24 @@
+name: paylens
+
+services:
+  mysql:
+    image: mysql:8.4
+    profiles: [infra]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # TCP ping fails during the init phase (networking is off), so the
+      # container turns healthy only after init scripts have run.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    mem_limit: 768m
+
+volumes:
+  mysql-data:
