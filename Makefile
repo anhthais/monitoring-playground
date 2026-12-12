@@ -20,10 +20,13 @@ test-integration:
 keys:
 	go run ./tools/devkeys -out deploy/dev-keys
 
+deploy/dev-keys/jwt_private.pem:
+	go run ./tools/devkeys -out deploy/dev-keys
+
 up-infra:
 	$(COMPOSE) --profile infra up -d --wait
 
-up:
+up: deploy/dev-keys/jwt_private.pem
 	$(COMPOSE) $(PROFILES) up -d --build --wait
 
 down:
