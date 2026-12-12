@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package paylens.payment.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "paylens/gen/paylens/payment/v1;paymentv1";
+
+// PaymentService owns merchant apps and the lifecycle of payment orders.
+service PaymentService {
+  // GetApp returns a merchant app with its signing keys. Internal callers only.
+  rpc GetApp(GetAppRequest) returns (GetAppResponse);
+  // CreateOrder is idempotent on (app_id, app_trans_id).
+  rpc CreateOrder(CreateOrderRequest) returns (CreateOrderResponse);
+  // PayOrder charges the user's wallet and finalizes the order.
+  rpc PayOrder(PayOrderRequest) returns (PayOrderResponse);
+  rpc QueryOrder(QueryOrderRequest) returns (QueryOrderResponse);
+}
+
+message App {
+  string app_id = 1;
+  string name = 2;
+  string key1 = 3;
+  string key2 = 4;
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_PENDING = 1;
+  ORDER_STATUS_SUCCEEDED = 2;
+  ORDER_STATUS_FAILED = 3;
+}
+
+message Order {
+  string order_token = 1;
+  string app_id = 2;
+  string app_trans_id = 3;
+  string app_user = 4;
+  int64 amount = 5;
+  string description = 6;
+  string callback_url = 7;
+  OrderStatus status = 8;
+  string fail_reason = 9;
+  string paid_by_user_id = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message GetAppRequest {
+  string app_id = 1;
+}
+
+message GetAppResponse {
+  App app = 1;
+}
+
+message CreateOrderRequest {
+  string app_id = 1;
+  string app_trans_id = 2;
+  string app_user = 3;
+  int64 amount = 4;
+  string description = 5;
+  string callback_url = 6;
+}
+
+message CreateOrderResponse {
+  Order order = 1;
+  // True when (app_id, app_trans_id) already existed and the stored order is returned.
+  bool duplicate = 2;
+}
+
+message PayOrderRequest {
+  string order_token = 1;
+  string user_id = 2;
+}
+
+message PayOrderResponse {
+  Order order = 1;
+}
+
+message QueryOrderRequest {
+  string app_id = 1;
+  string app_trans_id = 2;
+}
+
+message QueryOrderResponse {
+  Order order = 1;
+}

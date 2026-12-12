@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package paylens.wallet.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "paylens/gen/paylens/wallet/v1;walletv1";
+
+// WalletService keeps balances in a double-entry ledger.
+service WalletService {
+  // OpenAccount is idempotent on (owner_type, owner_id).
+  rpc OpenAccount(OpenAccountRequest) returns (OpenAccountResponse);
+  // Topup moves money from the bank clearing account to a user. Idempotent on ref.
+  rpc Topup(TopupRequest) returns (TopupResponse);
+  // Pay moves money from a user to a merchant. Idempotent on ref.
+  rpc Pay(PayRequest) returns (PayResponse);
+  rpc GetBalance(GetBalanceRequest) returns (GetBalanceResponse);
+  rpc ListTransactions(ListTransactionsRequest) returns (ListTransactionsResponse);
+}
+
+enum OwnerType {
+  OWNER_TYPE_UNSPECIFIED = 0;
+  OWNER_TYPE_USER = 1;
+  OWNER_TYPE_MERCHANT = 2;
+}
+
+message OpenAccountRequest {
+  OwnerType owner_type = 1;
+  string owner_id = 2;
+}
+
+message OpenAccountResponse {
+  int64 account_id = 1;
+}
+
+message TopupRequest {
+  string user_id = 1;
+  int64 amount = 2;
+  string ref = 3;
+}
+
+message TopupResponse {
+  int64 transfer_id = 1;
+  int64 balance = 2;
+}
+
+message PayRequest {
+  string user_id = 1;
+  string app_id = 2;
+  int64 amount = 3;
+  string ref = 4;
+}
+
+message PayResponse {
+  int64 transfer_id = 1;
+  int64 balance = 2;
+}
+
+message GetBalanceRequest {
+  string user_id = 1;
+}
+
+message GetBalanceResponse {
+  int64 balance = 1;
+  string currency = 2;
+}
+
+message ListTransactionsRequest {
+  string user_id = 1;
+  int32 limit = 2;
+}
+
+message Transaction {
+  int64 transfer_id = 1;
+  string type = 2;
+  string ref = 3;
+  // Signed from the user's point of view: negative = money out.
+  int64 amount = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message ListTransactionsResponse {
+  repeated Transaction transactions = 1;
+}

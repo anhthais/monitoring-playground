@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package paylens.user.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "paylens/gen/paylens/user/v1;userv1";
+
+// UserService registers wallet users and authenticates them.
+service UserService {
+  // Register creates the user and opens their wallet account.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  // Login returns a short-lived EdDSA JWT.
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+}
+
+message User {
+  string id = 1;
+  string phone = 2;
+  string name = 3;
+  string status = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message RegisterRequest {
+  string phone = 1;
+  string name = 2;
+  string password = 3;
+}
+
+message RegisterResponse {
+  User user = 1;
+}
+
+message LoginRequest {
+  string phone = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  string access_token = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message GetUserRequest {
+  string id = 1;
+}
+
+message GetUserResponse {
+  User user = 1;
+}
