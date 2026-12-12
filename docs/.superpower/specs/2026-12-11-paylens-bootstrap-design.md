@@ -64,9 +64,9 @@ Vòng tiền khép kín: `bank_clearing` (SYSTEM) → user (topup) → merchant 
 | Service | Transport | Storage | Trách nhiệm |
 |---|---|---|---|
 | api-gateway | HTTP (Gin); gRPC client | — | Verify MAC (key1 lấy từ payment-svc, cache in-memory) và JWT; map gRPC status ↔ return_code |
-| user-svc | gRPC | MySQL `user` (users) | `Register` (tạo user + `wallet.OpenAccount` trong cùng flow; wallet lỗi → rollback user; `OpenAccount` idempotent theo `owner_id` nên retry an toàn), `Login` (bcrypt, phát JWT; sai 5 lần → `LOCKED`), `GetUser` |
-| payment-svc | gRPC server; gRPC client → wallet | MySQL `payment` (apps, orders) | State machine `PENDING → SUCCEEDED/FAILED`; `Pay` gọi `wallet.Pay`; publish `payment.events` sau commit; `GetApp` cho gateway |
-| wallet-svc | gRPC | MySQL `wallet` (accounts, transfers, ledger_entries) | Double-entry ledger; `OpenAccount`, `Topup`, `Pay`, `GetBalance`, `ListTransactions`; lỗi `INSUFFICIENT_FUNDS` |
+| user-svc | gRPC | MySQL `paylens_user` (users) | `Register` (tạo user + `wallet.OpenAccount` trong cùng flow; wallet lỗi → rollback user; `OpenAccount` idempotent theo `owner_id` nên retry an toàn), `Login` (bcrypt, phát JWT; sai 5 lần → `LOCKED`), `GetUser` |
+| payment-svc | gRPC server; gRPC client → wallet | MySQL `paylens_payment` (apps, orders) | State machine `PENDING → SUCCEEDED/FAILED`; `Pay` gọi `wallet.Pay`; publish `payment.events` sau commit; `GetApp` cho gateway |
+| wallet-svc | gRPC | MySQL `paylens_wallet` (accounts, transfers, ledger_entries) | Double-entry ledger; `OpenAccount`, `Topup`, `Pay`, `GetBalance`, `ListTransactions`; lỗi `INSUFFICIENT_FUNDS` |
 | notification-svc | Kafka consumer, RabbitMQ pub/sub, HTTP client | — | Bridge event → webhook job; deliver callback ký `key2`; retry/DLQ |
 | merchant-mock | HTTP | — | Nhận callback; env cấu hình error rate & latency |
 
@@ -79,7 +79,7 @@ Vòng tiền khép kín: `bank_clearing` (SYSTEM) → user (topup) → merchant 
 - Invariant: tổng `balance` mọi account = 0. Job định kỳ (30s) trong wallet-svc export gauge `paylens_ledger_imbalance`; alert `LedgerImbalance` khi ≠ 0.
 
 ### 2.4 Infra
-MySQL 8.4 LTS (1 instance, 3 DB: `user`, `payment`, `wallet`), Kafka 4.x KRaft single broker, RabbitMQ 4.x (management + prometheus plugin).
+MySQL 8.4 LTS (1 instance, 3 DB: `paylens_user`, `paylens_payment`, `paylens_wallet`), Kafka 4.x KRaft single broker, RabbitMQ 4.x (management + prometheus plugin).
 
 ## 3. Observability
 
